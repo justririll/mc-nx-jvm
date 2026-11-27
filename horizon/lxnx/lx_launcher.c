@@ -969,28 +969,66 @@ static int fetch_modrinth_mods(const char *mc_ver, const char *query, MrMod *out
     return count;
 }
 
-static int install_modrinth_mod(const char *slug, const char *mc_ver, char *out_file, size_t file_cap, char *err, size_t err_cap) {
+static int gv_matches_prefix(const char *gv, const char *mc_ver) {
+    if (!gv || !mc_ver) return 0;
+    size_t n = strlen(mc_ver);
+    return strncmp(gv, mc_ver, n) == 0 && (gv[n] == 0 || gv[n] == '.');
+}
+
+static int install_modrinth_mod_rec(const char *slug_or_id, const char *mc_ver, int depth,
+                                    char *out_file, size_t file_cap, int *out_deps_installed,
+                                    char *err, size_t err_cap) {
     char eslug[192], ev[128], url[512];
-    url_encode(slug, eslug, sizeof eslug);
+    url_encode(slug_or_id, eslug, sizeof eslug);
     url_encode(mc_ver, ev, sizeof ev);
     snprintf(url, sizeof url,
              "https://api.modrinth.com/v2/project/%s/version?loaders=%%5B%%22fabric%%22%%5D&game_versions=%%5B%%22%s%%22%%5D",
              eslug, ev);
-    render_progress_screen("Install Mod", slug, 0, 0, 0, 0);
+    render_progress_screen(depth == 0 ? "Install Mod" : "Install Dependency", slug_or_id, 0, 0, 0, 0);
     MemBuf mb = {0};
-    if (download_to_mem(url, &mb, NULL) != 0) {
-        snprintf(err, err_cap, "Failed to query Modrinth versions for %s", slug);
-        return -1;
-    }
     json_error_t jerr;
-    json_t *arr = json_loads(mb.data, 0, &jerr);
-    free(mb.data);
-    if (!arr || !json_is_array(arr) || json_array_size(arr) == 0) {
+    json_t *arr = NULL;
+    if (download_to_mem(url, &mb, NULL) == 0) {
+        arr = json_loads(mb.data, 0, &jerr);
+        free(mb.data);
+    }
+
+    json_t *ver_obj = NULL;
+    if (arr && json_is_array(arr) && json_array_size(arr) > 0) {
+        ver_obj = json_array_get(arr, 0);
+    } else {
+        if (arr) { json_decref(arr); arr = NULL; }
+        snprintf(url, sizeof url,
+                 "https://api.modrinth.com/v2/project/%s/version?loaders=%%5B%%22fabric%%22%%5D",
+                 eslug);
+        memset(&mb, 0, sizeof mb);
+        if (download_to_mem(url, &mb, NULL) == 0) {
+            arr = json_loads(mb.data, 0, &jerr);
+            free(mb.data);
+            if (arr && json_is_array(arr)) {
+                size_t nv = json_array_size(arr);
+                for (size_t i = 0; i < nv && !ver_obj; i++) {
+                    json_t *v = json_array_get(arr, i);
+                    json_t *gvs = json_object_get(v, "game_versions");
+                    size_t ng = json_array_size(gvs);
+                    for (size_t j = 0; j < ng; j++) {
+                        if (gv_matches_prefix(json_string_value(json_array_get(gvs, j)), mc_ver)) {
+                            ver_obj = v;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!ver_obj) {
         if (arr) json_decref(arr);
-        snprintf(err, err_cap, "No Fabric build of %s for %s", slug, mc_ver);
+        snprintf(err, err_cap, "No Fabric build of %s for %s", slug_or_id, mc_ver);
         return -1;
     }
-    json_t *files = json_object_get(json_array_get(arr, 0), "files");
+
+    json_t *files = json_object_get(ver_obj, "files");
     json_t *chosen = NULL;
     size_t nf = json_array_size(files);
     for (size_t i = 0; i < nf; i++) {
@@ -1005,20 +1043,46 @@ static int install_modrinth_mod(const char *slug, const char *mc_ver, char *out_
         snprintf(err, err_cap, "Missing mod file URL");
         return -1;
     }
-    snprintf(out_file, file_cap, "%s", fname);
-    char dst[512];
-    snprintf(dst, sizeof dst, LX_ROOT "/mods/%s", fname);
-    char furl_copy[512];
-    snprintf(furl_copy, sizeof furl_copy, "%s", furl);
-    json_decref(arr);
 
-    int rc = download_file(furl_copy, dst, "Downloading Mod", out_file, 1, 1);
-    if (rc != 0) {
-        snprintf(err, err_cap, rc == -2 ? "Cancelled" : "Download failed");
-        return -1;
+    if (out_file && file_cap > 0) snprintf(out_file, file_cap, "%s", fname);
+    char fname_copy[160], furl_copy[512], dst[512];
+    snprintf(fname_copy, sizeof fname_copy, "%s", fname);
+    snprintf(furl_copy, sizeof furl_copy, "%s", furl);
+    snprintf(dst, sizeof dst, LX_ROOT "/mods/%s", fname_copy);
+
+    int downloaded = 0;
+    if (!file_exists_nonempty(dst, 0)) {
+        int rc = download_file(furl_copy, dst, depth == 0 ? "Downloading Mod" : "Downloading Dependency",
+                               fname_copy, 1, 1);
+        if (rc != 0) {
+            json_decref(arr);
+            snprintf(err, err_cap, rc == -2 ? "Cancelled" : "Download failed");
+            return -1;
+        }
+        downloaded = 1;
+        lx_logf("launcher: installed mod %s (%s)\n", fname_copy, mc_ver);
+        lx_log_flush();
     }
-    lx_logf("launcher: installed mod %s (%s)\n", out_file, mc_ver);
-    lx_log_flush();
+    if (depth > 0 && downloaded && out_deps_installed) (*out_deps_installed)++;
+
+    if (depth < 2) {
+        json_t *deps = json_object_get(ver_obj, "dependencies");
+        size_t nd = json_array_size(deps);
+        for (size_t i = 0; i < nd; i++) {
+            json_t *d = json_array_get(deps, i);
+            const char *dtype = json_string_value(json_object_get(d, "dependency_type"));
+            const char *dpid = json_string_value(json_object_get(d, "project_id"));
+            if (dtype && !strcmp(dtype, "required") && dpid && dpid[0]) {
+                char derr[128] = "";
+                if (install_modrinth_mod_rec(dpid, mc_ver, depth + 1, NULL, 0,
+                                             out_deps_installed, derr, sizeof derr) != 0) {
+                    lx_logf("launcher: dep %s failed: %s\n", dpid, derr);
+                }
+            }
+        }
+    }
+
+    json_decref(arr);
     return 0;
 }
 
@@ -1121,9 +1185,11 @@ static void open_mod_manager(const char *selected_ver_id) {
             } else if ((down & HidNpadButton_A) && n_mr > 0) {
                 MrMod *mm = &mmods[sel[1]];
                 char fname[160] = "", err[256] = "";
-                if (install_modrinth_mod(mm->slug, mc_ver, fname, sizeof fname, err, sizeof err) == 0) {
+                int deps = 0;
+                if (install_modrinth_mod_rec(mm->slug, mc_ver, 0, fname, sizeof fname, &deps, err, sizeof err) == 0) {
                     n_local = scan_local_mods(lmods, 256);
-                    snprintf(msg, sizeof msg, "Installed: %s", fname);
+                    if (deps > 0) snprintf(msg, sizeof msg, "Installed: %s (+%d deps)", fname, deps);
+                    else snprintf(msg, sizeof msg, "Installed: %s", fname);
                 } else {
                     snprintf(msg, sizeof msg, "Install error: %s", err);
                 }
