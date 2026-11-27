@@ -1284,6 +1284,205 @@ static void open_mod_manager(const char *selected_ver_id) {
     free(mmods);
 }
 
+// --- Scrollable Minecraft Crash & Log Viewer ---
+static void find_latest_crash_report(char *out_path, size_t cap) {
+    out_path[0] = 0;
+    DIR *d = opendir(LX_ROOT "/crash-reports");
+    if (!d) return;
+    char best[256] = "";
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (len > 4 && !strcmp(de->d_name + len - 4, ".txt")) {
+            if (strcmp(de->d_name, best) > 0) snprintf(best, sizeof best, "%s", de->d_name);
+        }
+    }
+    closedir(d);
+    if (best[0]) snprintf(out_path, cap, LX_ROOT "/crash-reports/%s", best);
+}
+
+static void free_log_lines(char **lines, int count) {
+    if (!lines) return;
+    for (int i = 0; i < count; i++) free(lines[i]);
+    free(lines);
+}
+
+static void load_log_lines(const char *path, int keep_tail, char ***out_lines, int *out_count) {
+    *out_lines = NULL;
+    *out_count = 0;
+    if (!path || !path[0]) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long sz = ftell(f);
+    if (sz <= 0) { fclose(f); return; }
+    long max_read = 131072;
+    long off = (keep_tail && sz > max_read) ? (sz - max_read) : 0;
+    size_t rsz = (size_t)((sz - off > max_read) ? max_read : (sz - off));
+    if (fseek(f, off, SEEK_SET) != 0) { fclose(f); return; }
+    char *buf = malloc(rsz + 1);
+    if (!buf) { fclose(f); return; }
+    size_t nread = fread(buf, 1, rsz, f);
+    fclose(f);
+    buf[nread] = 0;
+
+    char *p = buf;
+    if (off > 0) {
+        char *nl = strchr(p, '\n');
+        if (nl) p = nl + 1;
+    }
+
+    int cap = 1500, n = 0;
+    char **lines = calloc((size_t)cap, sizeof *lines);
+    if (!lines) { free(buf); return; }
+
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        while (len > 0 && p[len - 1] == '\r') len--;
+        if (len == 0) {
+            char *dup = strdup("");
+            if (keep_tail && n == cap) {
+                free(lines[0]);
+                memmove(lines, lines + 1, (size_t)(cap - 1) * sizeof *lines);
+                n--;
+            }
+            if (n < cap) lines[n++] = dup;
+            else free(dup);
+        } else {
+            for (size_t pos = 0; pos < len; pos += 106) {
+                size_t chunk = len - pos;
+                if (chunk > 106) chunk = 106;
+                char *dup = malloc(chunk + 1);
+                if (!dup) break;
+                memcpy(dup, p + pos, chunk);
+                dup[chunk] = 0;
+                if (keep_tail && n == cap) {
+                    free(lines[0]);
+                    memmove(lines, lines + 1, (size_t)(cap - 1) * sizeof *lines);
+                    n--;
+                }
+                if (n < cap) lines[n++] = dup;
+                else free(dup);
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    free(buf);
+    *out_lines = lines;
+    *out_count = n;
+}
+
+static void open_log_viewer(int crash_exit_code) {
+    char crash_path[512];
+    find_latest_crash_report(crash_path, sizeof crash_path);
+    const char *paths[3] = {
+        LX_ROOT "/logs/latest.log",
+        crash_path,
+        LX_ROOT "/lx.log"
+    };
+    const int keep_tail[3] = { 1, 0, 1 };
+    const char *tab_names[3] = { "latest.log", "Crash Report", "lx.log" };
+
+    char **lines[3] = { NULL, NULL, NULL };
+    int counts[3] = { 0, 0, 0 };
+    int scroll[3] = { 0, 0, 0 };
+    const int vis_rows = 21;
+
+    for (int t = 0; t < 3; t++) {
+        load_log_lines(paths[t], keep_tail[t], &lines[t], &counts[t]);
+        if (keep_tail[t] && counts[t] > vis_rows) scroll[t] = counts[t] - vis_rows;
+    }
+
+    int tab = 0;
+    if (counts[0] == 0 && counts[1] > 0) tab = 1;
+    else if (counts[0] == 0 && counts[2] > 0) tab = 2;
+
+    unsigned hold_tick = 0;
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        u64 down = padGetButtonsDown(&pad);
+        u64 held = padGetButtons(&pad);
+        if (down & (HidNpadButton_B | HidNpadButton_Minus)) break;
+        if (down & HidNpadButton_L) tab = (tab + 2) % 3;
+        if (down & HidNpadButton_R) tab = (tab + 1) % 3;
+
+        int max_sc = counts[tab] > vis_rows ? (counts[tab] - vis_rows) : 0;
+        int do_up = (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
+        int do_dn = (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
+        if (!do_up && !do_dn && ((held & (HidNpadButton_Up | HidNpadButton_StickLUp | HidNpadButton_Down | HidNpadButton_StickLDown)) != 0)) {
+            if (++hold_tick > 14 && (hold_tick % 3 == 0)) {
+                do_up = (held & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
+                do_dn = (held & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
+            }
+        } else if (!(held & (HidNpadButton_Up | HidNpadButton_StickLUp | HidNpadButton_Down | HidNpadButton_StickLDown))) {
+            hold_tick = 0;
+        }
+        if (do_up && scroll[tab] > 0) scroll[tab]--;
+        if (do_dn && scroll[tab] < max_sc) scroll[tab]++;
+        if (down & HidNpadButton_ZL) { scroll[tab] -= 18; if (scroll[tab] < 0) scroll[tab] = 0; }
+        if (down & HidNpadButton_ZR) { scroll[tab] += 18; if (scroll[tab] > max_sc) scroll[tab] = max_sc; }
+
+        SDL_SetRenderDrawColor(sdl_ren, 15, 18, 25, 255);
+        SDL_RenderClear(sdl_ren);
+        SDL_Color white = { 226, 232, 240, 255 };
+        SDL_Color green = { 74, 222, 128, 255 };
+        SDL_Color muted = { 148, 163, 184, 255 };
+        SDL_Color amber = { 251, 191, 36, 255 };
+        SDL_Color red   = { 248, 113, 113, 255 };
+
+        draw_rect(0, 0, 1280, 74, 22, 27, 38, 255);
+        draw_text(f_big, "MINECRAFT CRASH / LOG VIEWER", 36, 20, green);
+        if (crash_exit_code != 0) {
+            char eb[64]; snprintf(eb, sizeof eb, "Last exit code: %d", crash_exit_code);
+            draw_text(f_med, eb, 980, 24, red);
+        }
+
+        for (int t = 0; t < 3; t++) {
+            int tx = 36 + t * 230;
+            draw_rect(tx, 90, 214, 36, t == tab ? 38 : 26, t == tab ? 88 : 31, t == tab ? 60 : 42, 255);
+            draw_outline(tx, 90, 214, 36, t == tab ? 74 : 52, t == tab ? 222 : 62, t == tab ? 128 : 80, 255);
+            draw_text(f_sm, tab_names[t], tx + 16, 99, t == tab ? white : muted);
+        }
+        if (counts[tab] > 0) {
+            char pos[64];
+            snprintf(pos, sizeof pos, "Lines %d-%d / %d", scroll[tab] + 1,
+                     (scroll[tab] + vis_rows < counts[tab]) ? (scroll[tab] + vis_rows) : counts[tab],
+                     counts[tab]);
+            draw_text(f_sm, pos, 1020, 99, muted);
+        }
+
+        draw_rect(36, 138, 1208, 496, 18, 22, 31, 255);
+        draw_outline(36, 138, 1208, 496, 46, 56, 74, 255);
+
+        if (counts[tab] == 0) {
+            draw_text(f_med, tab == 1 ? "No crash reports found in sdmc:/mc/crash-reports." : "Log file is empty or missing.", 62, 168, muted);
+        } else {
+            for (int r = 0; r < vis_rows && scroll[tab] + r < counts[tab]; r++) {
+                const char *ln = lines[tab][scroll[tab] + r];
+                if (!ln[0]) continue;
+                SDL_Color lc = white;
+                if (strstr(ln, "ERROR") || strstr(ln, "Exception") || strstr(ln, "Fatal") ||
+                    strstr(ln, "Caused by") || strstr(ln, "Incompatible") || strstr(ln, "requires") || strstr(ln, "missing")) {
+                    lc = red;
+                } else if (strstr(ln, "WARN") || strstr(ln, "Fix:")) {
+                    lc = amber;
+                }
+                draw_text(f_sm, ln, 50, 148 + r * 22, lc);
+            }
+        }
+
+        draw_rect(0, 650, 1280, 70, 22, 27, 38, 255);
+        draw_text(f_sm, paths[tab][0] ? paths[tab] : "(none)", 36, 660, muted);
+        draw_text(f_sm, "[Up/Down] Scroll   [ZL/ZR] Page   [L/R] Switch Tab   [B] Back to Launcher", 36, 686, white);
+        SDL_RenderPresent(sdl_ren);
+    }
+
+    for (int t = 0; t < 3; t++) free_log_lines(lines[t], counts[t]);
+}
+
 int lx_launcher_run(char **out_argv, int max_args) {
     mkdir(LX_ROOT, 0777);
     mkdir(LX_ROOT "/versions", 0777);
@@ -1326,6 +1525,18 @@ int lx_launcher_run(char **out_argv, int max_args) {
     char status_msg[256] = "Ready. Pick any version and press [A] to Download & Play.";
     rebuild_filter(&sel);
 
+    FILE *lef = fopen(LX_ROOT "/last_exit", "r");
+    if (lef) {
+        int last_code = 1;
+        if (fscanf(lef, "%d", &last_code) != 1) last_code = 1;
+        fclose(lef);
+        remove(LX_ROOT "/last_exit");
+        if (last_code != 0) {
+            snprintf(status_msg, sizeof status_msg, "Previous launch exited with code %d. Press [B] anytime for logs.", last_code);
+            open_log_viewer(last_code);
+        }
+    }
+
     u32 bat_pct = 0;
     PsmChargerType chg_type = PsmChargerType_Unconnected;
     unsigned bat_tick = 0;
@@ -1342,6 +1553,7 @@ int lx_launcher_run(char **out_argv, int max_args) {
         padUpdate(&pad);
         u64 down = padGetButtonsDown(&pad);
         if (down & HidNpadButton_Minus) { launched_n = -1; break; }
+        if (down & HidNpadButton_B) open_log_viewer(0);
         if (down & HidNpadButton_L) {
             cfg.filter = (cfg.filter + 3) % 4;
             rebuild_filter(&sel); scroll = 0; save_cfg();
@@ -1477,7 +1689,7 @@ int lx_launcher_run(char **out_argv, int max_args) {
         // Footer
         draw_rect(0, 650, 1280, 70, 22, 27, 38, 255);
         draw_text(f_sm, status_msg, 36, 660, amber);
-        draw_text(f_sm, "[A] Play   [ZL] Mods   [ZR] Fabric   [L/R] Filter   [X] User   [Y] Gyro   [-] Quit", 36, 686, white);
+        draw_text(f_sm, "[A] Play  [ZL] Mods  [ZR] Fabric  [B] Logs  [L/R] Filter  [X] User  [Y] Gyro  [-] Quit", 36, 686, white);
 
         SDL_RenderPresent(sdl_ren);
     }

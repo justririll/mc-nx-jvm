@@ -90,6 +90,13 @@ static void at_exit(void) { lx_logf("atexit: process exiting\n"); lx_log_flush()
 
 _Noreturn void lx_exit_process(int code) {
     lx_logf("exit(%d)\n", code);
+    lx_log_flush();
+    if (code != 0) {
+        FILE *ef = fopen(LX_ROOT "/last_exit", "w");
+        if (ef) { fprintf(ef, "%d\n", code); fclose(ef); }
+    } else {
+        remove(LX_ROOT "/last_exit");
+    }
     // libnx's exit returns to the loader with the main thread's saved context; from any other thread (Minecraft exits
     // from its server thread) that jumps into the weeds, so leave directly
     if (threadGetCurHandle() != envGetMainThreadHandle()) svcExitProcess();
