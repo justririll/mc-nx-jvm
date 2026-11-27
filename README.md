@@ -1,3 +1,5 @@
+> **Note:** This project was vibe-coded with **Gemini Neon**.
+
 # mc-nx-jvm
 
 Minecraft: Java Edition on **Nintendo Switch** (Horizon OS / Atmosphère) running directly on an **OpenJDK 25 HotSpot Server VM** (AArch64 C1+C2 dual-mapped RW/RX JIT), Mesa OpenGL 4.3 (`libEGL`/`nvc0`), OpenAL Soft, and a native SDL2 launcher with Fabric + Modrinth support.
