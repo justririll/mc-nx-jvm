@@ -1,0 +1,1798 @@
+diff --git a/src/hotspot/cpu/aarch64/assembler_aarch64.cpp b/src/hotspot/cpu/aarch64/assembler_aarch64.cpp
+index 5e5d6c16b..d3ad346b7 100644
+--- a/src/hotspot/cpu/aarch64/assembler_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/assembler_aarch64.cpp
+@@ -163,7 +163,7 @@ void Address::lea(MacroAssembler *as, Register r) const {
+ #define fixed current_insn.fixed
+ 
+   void Assembler::adr(Register Rd, address adr) {
+-    intptr_t offset = adr - pc();
++    intptr_t offset = lx_jit_to_rx(adr) - lx_jit_to_rx(pc());
+     int offset_lo = offset & 3;
+     offset >>= 2;
+     starti;
+@@ -172,8 +172,8 @@ void Address::lea(MacroAssembler *as, Register r) const {
+   }
+ 
+   void Assembler::_adrp(Register Rd, address adr) {
+-    uint64_t pc_page = (uint64_t)pc() >> 12;
+-    uint64_t adr_page = (uint64_t)adr >> 12;
++    uint64_t pc_page = (uint64_t)lx_jit_to_rx(pc()) >> 12;
++    uint64_t adr_page = (uint64_t)lx_jit_to_rx(adr) >> 12;
+     intptr_t offset = adr_page - pc_page;
+     int offset_lo = offset & 3;
+     offset >>= 2;
+diff --git a/src/hotspot/cpu/aarch64/assembler_aarch64.hpp b/src/hotspot/cpu/aarch64/assembler_aarch64.hpp
+index 573b45126..a8538961c 100644
+--- a/src/hotspot/cpu/aarch64/assembler_aarch64.hpp
++++ b/src/hotspot/cpu/aarch64/assembler_aarch64.hpp
+@@ -932,14 +932,14 @@ class Assembler : public AbstractAssembler {
+   static const uint64_t branch_range = NOT_DEBUG(128 * M) DEBUG_ONLY(2 * M);
+ 
+   static bool reachable_from_branch_at(address branch, address target) {
+-    return g_uabs(target - branch) < branch_range;
++    return g_uabs(lx_jit_to_rx(target) - lx_jit_to_rx(branch)) < branch_range;
+   }
+ 
+   // Unconditional branch (immediate)
+ #define INSN(NAME, opcode)                                              \
+   void NAME(address dest) {                                             \
+     starti;                                                             \
+-    int64_t offset = (dest - pc()) >> 2;                                \
++    int64_t offset = (lx_jit_to_rx(dest) - lx_jit_to_rx(pc())) >> 2;    \
+     DEBUG_ONLY(assert(reachable_from_branch_at(pc(), dest), "debug only")); \
+     f(opcode, 31), f(0b00101, 30, 26), sf(offset, 25, 0);               \
+   }                                                                     \
+diff --git a/src/hotspot/cpu/aarch64/c1_LIRAssembler_aarch64.cpp b/src/hotspot/cpu/aarch64/c1_LIRAssembler_aarch64.cpp
+index 9730e75f2..96c60cb57 100644
+--- a/src/hotspot/cpu/aarch64/c1_LIRAssembler_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/c1_LIRAssembler_aarch64.cpp
+@@ -668,7 +668,12 @@ void LIR_Assembler::const2mem(LIR_Opr src, LIR_Opr dest, BasicType type, CodeEmi
+     insn = &Assembler::str;  // unreachable
+   }
+ 
+-  if (info) add_debug_info_for_null_check_here(info);
++  if (!ImplicitNullChecks && info) {
++    ImplicitNullCheckStub* stub = add_debug_info_for_null_check_here(info);
++    __ cbz(to_addr->base()->as_pointer_register(), *stub->entry());
++  } else if (info) {
++    add_debug_info_for_null_check_here(info);
++  }
+   (_masm->*insn)(zr, as_Address(to_addr, rscratch1));
+ }
+ 
+@@ -772,6 +777,10 @@ void LIR_Assembler::reg2mem(LIR_Opr src, LIR_Opr dest, BasicType type, LIR_Patch
+     }
+   }
+ 
++  if (!ImplicitNullChecks && info != nullptr) {
++    ImplicitNullCheckStub* stub = add_debug_info_for_null_check_here(info);
++    __ cbz(to_addr->base()->as_pointer_register(), *stub->entry());
++  }
+   int null_check_here = code_offset();
+   switch (type) {
+     case T_FLOAT: {
+@@ -826,7 +835,7 @@ void LIR_Assembler::reg2mem(LIR_Opr src, LIR_Opr dest, BasicType type, LIR_Patch
+     default:
+       ShouldNotReachHere();
+   }
+-  if (info != nullptr) {
++  if (ImplicitNullChecks && info != nullptr) {
+     add_debug_info_for_null_check(null_check_here, info);
+   }
+ }
+@@ -922,7 +931,10 @@ void LIR_Assembler::mem2reg(LIR_Opr src, LIR_Opr dest, BasicType type, LIR_Patch
+     return;
+   }
+ 
+-  if (info != nullptr) {
++  if (!ImplicitNullChecks && info != nullptr) {
++    ImplicitNullCheckStub* stub = add_debug_info_for_null_check_here(info);
++    __ cbz(from_addr->base()->as_pointer_register(), *stub->entry());
++  } else if (info != nullptr) {
+     add_debug_info_for_null_check_here(info);
+   }
+   int null_check_here = code_offset();
+@@ -1437,7 +1449,12 @@ void LIR_Assembler::emit_opTypeCheck(LIR_OpTypeCheck* op) {
+       __ cbz(value, done);
+     }
+ 
+-    add_debug_info_for_null_check_here(op->info_for_exception());
++    if (!ImplicitNullChecks) {
++      ImplicitNullCheckStub* stub = add_debug_info_for_null_check_here(op->info_for_exception());
++      __ cbz(array, *stub->entry());
++    } else {
++      add_debug_info_for_null_check_here(op->info_for_exception());
++    }
+     __ load_klass(k_RInfo, array);
+     __ load_klass(klass_RInfo, value);
+ 
+@@ -2486,15 +2503,20 @@ void LIR_Assembler::emit_lock(LIR_OpLock* op) {
+   Register temp = op->scratch_opr()->as_register();
+   if (LockingMode == LM_MONITOR) {
+     if (op->info() != nullptr) {
+-      add_debug_info_for_null_check_here(op->info());
+-      __ null_check(obj, -1);
++      ImplicitNullCheckStub* stub = add_debug_info_for_null_check_here(op->info());
++      if (!ImplicitNullChecks) __ cbz(obj, *stub->entry());
++      else __ null_check(obj, -1);
+     }
+     __ b(*op->stub()->entry());
+   } else if (op->code() == lir_lock) {
+     assert(BasicLock::displaced_header_offset_in_bytes() == 0, "lock_reg must point to the displaced header");
++    if (!ImplicitNullChecks && op->info() != nullptr) {
++      ImplicitNullCheckStub* stub = add_debug_info_for_null_check_here(op->info());
++      __ cbz(obj, *stub->entry());
++    }
+     // add debug info for NullPointerException only if one is possible
+     int null_check_offset = __ lock_object(hdr, obj, lock, temp, *op->stub()->entry());
+-    if (op->info() != nullptr) {
++    if (ImplicitNullChecks && op->info() != nullptr) {
+       add_debug_info_for_null_check(null_check_offset, op->info());
+     }
+     // done
+@@ -2512,7 +2534,10 @@ void LIR_Assembler::emit_load_klass(LIR_OpLoadKlass* op) {
+   Register result = op->result_opr()->as_pointer_register();
+ 
+   CodeEmitInfo* info = op->info();
+-  if (info != nullptr) {
++  if (!ImplicitNullChecks && info != nullptr) {
++    ImplicitNullCheckStub* stub = add_debug_info_for_null_check_here(info);
++    __ cbz(obj, *stub->entry());
++  } else if (info != nullptr) {
+     add_debug_info_for_null_check_here(info);
+   }
+ 
+diff --git a/src/hotspot/cpu/aarch64/c1_MacroAssembler_aarch64.hpp b/src/hotspot/cpu/aarch64/c1_MacroAssembler_aarch64.hpp
+index fc8e83d70..d6431675a 100644
+--- a/src/hotspot/cpu/aarch64/c1_MacroAssembler_aarch64.hpp
++++ b/src/hotspot/cpu/aarch64/c1_MacroAssembler_aarch64.hpp
+@@ -109,7 +109,10 @@ using MacroAssembler::null_check;
+   void invalidate_registers(bool inv_r0, bool inv_r19, bool inv_r2, bool inv_r3, bool inv_r4, bool inv_r5) PRODUCT_RETURN;
+ 
+   // This platform only uses signal-based null checks. The Label is not needed.
+-  void null_check(Register r, Label *Lnull = nullptr) { MacroAssembler::null_check(r); }
++  void null_check(Register r, Label *Lnull = nullptr) {
++    if (!ImplicitNullChecks && Lnull != nullptr) { cbz(r, *Lnull); return; }
++    MacroAssembler::null_check(r);
++  }
+ 
+   void load_parameter(int offset_in_words, Register reg);
+ 
+diff --git a/src/hotspot/cpu/aarch64/frame_aarch64.cpp b/src/hotspot/cpu/aarch64/frame_aarch64.cpp
+index 7ffba17ba..401305565 100644
+--- a/src/hotspot/cpu/aarch64/frame_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/frame_aarch64.cpp
+@@ -280,6 +280,7 @@ bool frame::safe_for_sender(JavaThread *thread) {
+ 
+ void frame::patch_pc(Thread* thread, address pc) {
+   assert(_cb == CodeCache::find_blob(pc), "unexpected pc");
++  pc = lx_jit_to_rx(pc);
+   address* pc_addr = &(((address*) sp())[-1]);
+   address signed_pc = pauth_sign_return_address(pc);
+   address pc_old = pauth_strip_verifiable(*pc_addr);
+diff --git a/src/hotspot/cpu/aarch64/interp_masm_aarch64.cpp b/src/hotspot/cpu/aarch64/interp_masm_aarch64.cpp
+index c7ad3e736..1f8d44199 100644
+--- a/src/hotspot/cpu/aarch64/interp_masm_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/interp_masm_aarch64.cpp
+@@ -1561,7 +1561,7 @@ void InterpreterMacroAssembler::call_VM_preemptable(Register oop_result,
+ }
+ 
+ void InterpreterMacroAssembler::restore_after_resume(bool is_native) {
+-  lea(rscratch1, ExternalAddress(Interpreter::cont_resume_interpreter_adapter()));
++  lea(rscratch1, ExternalAddress(lx_jit_to_rx(Interpreter::cont_resume_interpreter_adapter())));
+   blr(rscratch1);
+   if (is_native) {
+     // On resume we need to set up stack as expected
+@@ -1835,3 +1835,14 @@ void InterpreterMacroAssembler::verify_field_offset(Register reg) {
+   bind(L);
+ }
+ #endif
++
++void InterpreterMacroAssembler::null_check(Register reg, int offset) {
++  if (!ImplicitNullChecks) {
++    Label ok;
++    cbnz(reg, ok);
++    far_jump(RuntimeAddress(lx_jit_to_rx(Interpreter::throw_NullPointerException_entry())));
++    bind(ok);
++    return;
++  }
++  MacroAssembler::null_check(reg, offset);
++}
+diff --git a/src/hotspot/cpu/aarch64/interp_masm_aarch64.hpp b/src/hotspot/cpu/aarch64/interp_masm_aarch64.hpp
+index bbc405e2e..ba6b86493 100644
+--- a/src/hotspot/cpu/aarch64/interp_masm_aarch64.hpp
++++ b/src/hotspot/cpu/aarch64/interp_masm_aarch64.hpp
+@@ -226,16 +226,7 @@ class InterpreterMacroAssembler: public MacroAssembler {
+                          bool notify_jvmdi = true);
+ 
+   // FIXME: Give us a valid frame at a null check.
+-  virtual void null_check(Register reg, int offset = -1) {
+-// #ifdef ASSERT
+-//     save_bcp();
+-//     set_last_Java_frame(esp, rfp, (address) pc());
+-// #endif
+-    MacroAssembler::null_check(reg, offset);
+-// #ifdef ASSERT
+-//     reset_last_Java_frame(true);
+-// #endif
+-  }
++  virtual void null_check(Register reg, int offset = -1);
+ 
+   // Object locking
+   void lock_object  (Register lock_reg);
+diff --git a/src/hotspot/cpu/aarch64/jniFastGetField_aarch64.cpp b/src/hotspot/cpu/aarch64/jniFastGetField_aarch64.cpp
+index 8bec45b4b..7599e5908 100644
+--- a/src/hotspot/cpu/aarch64/jniFastGetField_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/jniFastGetField_aarch64.cpp
+@@ -207,7 +207,7 @@ address JNI_FastGetField::generate_fast_get_int_field0(BasicType type) {
+   }
+   __ flush ();
+ 
+-  return fast_entry;
++  return lx_jit_to_rx(fast_entry);
+ }
+ 
+ address JNI_FastGetField::generate_fast_get_boolean_field() {
+diff --git a/src/hotspot/cpu/aarch64/macroAssembler_aarch64.cpp b/src/hotspot/cpu/aarch64/macroAssembler_aarch64.cpp
+index 6576a180d..80a3c1d58 100644
+--- a/src/hotspot/cpu/aarch64/macroAssembler_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/macroAssembler_aarch64.cpp
+@@ -274,22 +274,22 @@ class Patcher : public RelocActions {
+   Patcher(address insn_addr) : RelocActions(insn_addr) {}
+ 
+   virtual int unconditionalBranch(address insn_addr, address &target) {
+-    intptr_t offset = (target - insn_addr) >> 2;
++    intptr_t offset = (lx_jit_to_rx(target) - lx_jit_to_rx(insn_addr)) >> 2;
+     Instruction_aarch64::spatch(insn_addr, 25, 0, offset);
+     return 1;
+   }
+   virtual int conditionalBranch(address insn_addr, address &target) {
+-    intptr_t offset = (target - insn_addr) >> 2;
++    intptr_t offset = (lx_jit_to_rx(target) - lx_jit_to_rx(insn_addr)) >> 2;
+     Instruction_aarch64::spatch(insn_addr, 23, 5, offset);
+     return 1;
+   }
+   virtual int testAndBranch(address insn_addr, address &target) {
+-    intptr_t offset = (target - insn_addr) >> 2;
++    intptr_t offset = (lx_jit_to_rx(target) - lx_jit_to_rx(insn_addr)) >> 2;
+     Instruction_aarch64::spatch(insn_addr, 18, 5, offset);
+     return 1;
+   }
+   virtual int loadStore(address insn_addr, address &target) {
+-    intptr_t offset = (target - insn_addr) >> 2;
++    intptr_t offset = (lx_jit_to_rx(target) - lx_jit_to_rx(insn_addr)) >> 2;
+     Instruction_aarch64::spatch(insn_addr, 23, 5, offset);
+     return 1;
+   }
+@@ -298,7 +298,7 @@ class Patcher : public RelocActions {
+     assert(Instruction_aarch64::extract(_insn, 28, 24) == 0b10000, "must be");
+ #endif
+     // PC-rel. addressing
+-    ptrdiff_t offset = target - insn_addr;
++    ptrdiff_t offset = lx_jit_to_rx(target) - lx_jit_to_rx(insn_addr);
+     int offset_lo = offset & 3;
+     offset >>= 2;
+     Instruction_aarch64::spatch(insn_addr, 23, 5, offset);
+@@ -310,15 +310,14 @@ class Patcher : public RelocActions {
+ #ifdef ASSERT
+     assert(Instruction_aarch64::extract(_insn, 28, 24) == 0b10000, "must be");
+ #endif
+-    ptrdiff_t offset = target - insn_addr;
+     instructions = 2;
+     precond(inner != nullptr);
+     // Give the inner reloc a chance to modify the target.
+-    address adjusted_target = target;
++    address adjusted_target = lx_jit_to_rx(target);
+     instructions = (*inner)(insn_addr, adjusted_target);
+-    uintptr_t pc_page = (uintptr_t)insn_addr >> 12;
+-    uintptr_t adr_page = (uintptr_t)adjusted_target >> 12;
+-    offset = adr_page - pc_page;
++    uintptr_t pc_page = (uintptr_t)lx_jit_to_rx(insn_addr) >> 12;
++    uintptr_t adr_page = (uintptr_t)lx_jit_to_rx(adjusted_target) >> 12;
++    ptrdiff_t offset = adr_page - pc_page;
+     int offset_lo = offset & 3;
+     offset >>= 2;
+     Instruction_aarch64::spatch(insn_addr, 23, 5, offset);
+@@ -343,7 +342,7 @@ class Patcher : public RelocActions {
+   static int adrpMovk_impl(address insn_addr, address &target) {
+     uintptr_t dest = uintptr_t(target);
+     Instruction_aarch64::patch(insn_addr + sizeof (uint32_t), 20, 5, (uintptr_t)target >> 32);
+-    dest = (dest & 0xffffffffULL) | (uintptr_t(insn_addr) & 0xffff00000000ULL);
++    dest = (dest & 0xffffffffULL) | (uintptr_t(lx_jit_to_rx(insn_addr)) & 0xffff00000000ULL);
+     target = address(dest);
+     return 2;
+   }
+@@ -402,29 +401,29 @@ class AArch64Decoder : public RelocActions {
+ 
+   virtual int loadStore(address insn_addr, address &target) {
+     intptr_t offset = Instruction_aarch64::sextract(_insn, 23, 5);
+-    target = insn_addr + (offset << 2);
++    target = lx_jit_to_rw(lx_jit_to_rx(insn_addr) + (offset << 2));
+     return 1;
+   }
+   virtual int unconditionalBranch(address insn_addr, address &target) {
+     intptr_t offset = Instruction_aarch64::sextract(_insn, 25, 0);
+-    target = insn_addr + (offset << 2);
++    target = lx_jit_to_rw(lx_jit_to_rx(insn_addr) + (offset << 2));
+     return 1;
+   }
+   virtual int conditionalBranch(address insn_addr, address &target) {
+     intptr_t offset = Instruction_aarch64::sextract(_insn, 23, 5);
+-    target = address(((uint64_t)insn_addr + (offset << 2)));
++    target = lx_jit_to_rw(address(((uint64_t)lx_jit_to_rx(insn_addr) + (offset << 2))));
+     return 1;
+   }
+   virtual int testAndBranch(address insn_addr, address &target) {
+     intptr_t offset = Instruction_aarch64::sextract(_insn, 18, 5);
+-    target = address(((uint64_t)insn_addr + (offset << 2)));
++    target = lx_jit_to_rw(address(((uint64_t)lx_jit_to_rx(insn_addr) + (offset << 2))));
+     return 1;
+   }
+   virtual int adr(address insn_addr, address &target) {
+     // PC-rel. addressing
+     intptr_t offset = Instruction_aarch64::extract(_insn, 30, 29);
+     offset |= Instruction_aarch64::sextract(_insn, 23, 5) << 2;
+-    target = address((uint64_t)insn_addr + offset);
++    target = lx_jit_to_rw(address((uint64_t)lx_jit_to_rx(insn_addr) + offset));
+     return 1;
+   }
+   virtual int adrp(address insn_addr, address &target, reloc_insn inner) {
+@@ -433,13 +432,13 @@ class AArch64Decoder : public RelocActions {
+     offset |= Instruction_aarch64::sextract(_insn, 23, 5) << 2;
+     int shift = 12;
+     offset <<= shift;
+-    uint64_t target_page = ((uint64_t)insn_addr) + offset;
++    uint64_t target_page = ((uint64_t)lx_jit_to_rx(insn_addr)) + offset;
+     target_page &= ((uint64_t)-1) << shift;
+-    uint32_t insn2 = insn_at(1);
+     target = address(target_page);
+     precond(inner != nullptr);
+-    (*inner)(insn_addr, target);
+-    return 2;
++    int n = (*inner)(insn_addr, target);
++    target = lx_jit_to_rw(target);
++    return n;
+   }
+   static int adrpMem_impl(address insn_addr, address &target) {
+     uint32_t insn2 = insn_at(insn_addr, 1);
+@@ -967,7 +966,7 @@ address MacroAssembler::emit_trampoline_stub(int insts_call_instruction_offset,
+   bind(target);
+   assert(offset() - stub_start_offset == NativeCallTrampolineStub::data_offset,
+          "should be");
+-  emit_int64((int64_t)dest);
++  emit_int64((int64_t)lx_jit_to_rx(dest));
+ 
+   const address stub_start_addr = addr_at(stub_start_offset);
+ 
+@@ -5596,7 +5595,7 @@ void MacroAssembler::movoop(Register dst, jobject obj) {
+   }
+   RelocationHolder rspec = oop_Relocation::spec(oop_index);
+ 
+-  if (BarrierSet::barrier_set()->barrier_set_assembler()->supports_instruction_patching()) {
++  if (false && BarrierSet::barrier_set()->barrier_set_assembler()->supports_instruction_patching()) {
+     mov(dst, Address((address)obj, rspec));
+   } else {
+     address dummy = address(uintptr_t(pc()) & -wordSize); // A nearby aligned address
+@@ -5738,6 +5737,26 @@ void MacroAssembler::get_polling_page(Register dest, relocInfo::relocType rtype)
+ // already be in r.
+ address MacroAssembler::read_polling_page(Register r, relocInfo::relocType rtype) {
+   address mark;
++  if (!ImplicitNullChecks) {
++    Label poll_mark, done;
++    {
++      InstructionMark im(this);
++      code_section()->relocate(inst_mark(), rtype);
++      bind(poll_mark);
++      ldr(rscratch1, Address(rthread, JavaThread::polling_word_offset()));
++      mark = inst_mark();
++    }
++    tbz(rscratch1, log2i_exact(SafepointMechanism::poll_bit()), done);
++    adr(rscratch1, poll_mark);
++    str(rscratch1, Address(rthread, JavaThread::saved_exception_pc_offset()));
++    address handler = SharedRuntime::polling_page_vectors_safepoint_handler_blob() != nullptr
++        ? SharedRuntime::polling_page_vectors_safepoint_handler_blob()->entry_point()
++        : SharedRuntime::polling_page_safepoint_handler_blob()->entry_point();
++    far_jump(RuntimeAddress(handler));
++    bind(done);
++    verify_cross_modify_fence_not_required();
++    return mark;
++  }
+   {
+     InstructionMark im(this);
+     code_section()->relocate(inst_mark(), rtype);
+@@ -5750,9 +5769,10 @@ address MacroAssembler::read_polling_page(Register r, relocInfo::relocType rtype
+ 
+ void MacroAssembler::adrp(Register reg1, const Address &dest, uint64_t &byte_offset) {
+   relocInfo::relocType rtype = dest.rspec().reloc()->type();
+-  uint64_t low_page = (uint64_t)CodeCache::low_bound() >> 12;
+-  uint64_t high_page = (uint64_t)(CodeCache::high_bound()-1) >> 12;
+-  uint64_t dest_page = (uint64_t)dest.target() >> 12;
++  uint64_t low_page = (uint64_t)lx_jit_to_rx(CodeCache::low_bound()) >> 12;
++  uint64_t high_page = (uint64_t)lx_jit_to_rx(CodeCache::high_bound()-1) >> 12;
++  uint64_t eff_target = (uint64_t)lx_jit_to_rx(dest.target());
++  uint64_t dest_page = eff_target >> 12;
+   int64_t offset_low = dest_page - low_page;
+   int64_t offset_high = dest_page - high_page;
+ 
+@@ -5764,14 +5784,13 @@ void MacroAssembler::adrp(Register reg1, const Address &dest, uint64_t &byte_off
+   // 8143067: Ensure that the adrp can reach the dest from anywhere within
+   // the code cache so that if it is relocated we know it will still reach
+   if (offset_high >= -(1<<20) && offset_low < (1<<20)) {
+-    _adrp(reg1, dest.target());
++    _adrp(reg1, (address)eff_target);
+   } else {
+-    uint64_t target = (uint64_t)dest.target();
+     uint64_t adrp_target
+-      = (target & 0xffffffffULL) | ((uint64_t)pc() & 0xffff00000000ULL);
++      = (eff_target & 0xffffffffULL) | ((uint64_t)lx_jit_to_rx(pc()) & 0xffff00000000ULL);
+ 
+     _adrp(reg1, (address)adrp_target);
+-    movk(reg1, target >> 32, 32);
++    movk(reg1, eff_target >> 32, 32);
+   }
+   byte_offset = (uint64_t)dest.target() & 0xfff;
+ }
+diff --git a/src/hotspot/cpu/aarch64/methodHandles_aarch64.cpp b/src/hotspot/cpu/aarch64/methodHandles_aarch64.cpp
+index cdf67e342..5a625a7ef 100644
+--- a/src/hotspot/cpu/aarch64/methodHandles_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/methodHandles_aarch64.cpp
+@@ -26,7 +26,9 @@
+ #include "asm/macroAssembler.hpp"
+ #include "classfile/javaClasses.inline.hpp"
+ #include "classfile/vmClasses.hpp"
++#include "compiler/compiler_globals.hpp"
+ #include "compiler/disassembler.hpp"
++#include "runtime/sharedRuntime.hpp"
+ #include "interpreter/interpreter.hpp"
+ #include "interpreter/interpreterRuntime.hpp"
+ #include "memory/allocation.inline.hpp"
+@@ -363,9 +365,15 @@ void MethodHandles::generate_method_handle_dispatch(MacroAssembler* _masm,
+     Register temp1_recv_klass = temp1;
+     if (iid != vmIntrinsics::_linkToStatic) {
+       __ verify_oop(receiver_reg);
++      if (!ImplicitNullChecks) {
++        Label ok;
++        __ cbnz(receiver_reg, ok);
++        __ far_jump(RuntimeAddress(SharedRuntime::throw_NullPointerException_at_call_entry()));
++        __ bind(ok);
++      }
+       if (iid == vmIntrinsics::_linkToSpecial) {
+         // Don't actually load the klass; just null-check the receiver.
+-        __ null_check(receiver_reg);
++        if (ImplicitNullChecks) __ null_check(receiver_reg);
+       } else {
+         // load receiver klass itself
+         __ load_klass(temp1_recv_klass, receiver_reg);
+diff --git a/src/hotspot/cpu/aarch64/nativeInst_aarch64.cpp b/src/hotspot/cpu/aarch64/nativeInst_aarch64.cpp
+index 33158d6b9..de02b76a3 100644
+--- a/src/hotspot/cpu/aarch64/nativeInst_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/nativeInst_aarch64.cpp
+@@ -51,24 +51,24 @@ void NativeInstruction::wrote(int offset) {
+ 
+ address NativeCall::destination() const {
+   address addr = instruction_address();
+-  address destination = addr + displacement();
++  address destination = lx_jit_to_rx(addr) + displacement();
+ 
+   // Performance optimization: no need to call find_blob() if it is a self-call
+-  if (destination == addr) {
+-    return destination;
++  if (lx_jit_to_rw(destination) == lx_jit_to_rw(addr)) {
++    return lx_jit_to_rx(destination);
+   }
+ 
+   // Do we use a trampoline stub for this call?
+   CodeBlob* cb = CodeCache::find_blob(addr);
+   assert(cb != nullptr && cb->is_nmethod(), "nmethod expected");
+   nmethod *nm = cb->as_nmethod();
+-  if (nm->stub_contains(destination) && is_NativeCallTrampolineStub_at(destination)) {
++  address rw_dest = lx_jit_to_rw(destination);
++  if (nm->stub_contains(rw_dest) && is_NativeCallTrampolineStub_at(rw_dest)) {
+     // Yes we do, so get the destination from the trampoline stub.
+-    const address trampoline_stub_addr = destination;
+-    destination = nativeCallTrampolineStub_at(trampoline_stub_addr)->destination();
++    destination = nativeCallTrampolineStub_at(rw_dest)->destination();
+   }
+ 
+-  return destination;
++  return lx_jit_to_rx(destination);
+ }
+ 
+ // Similar to replace_mt_safe, but just changes the destination. The
+@@ -110,7 +110,7 @@ address NativeCall::get_trampoline() {
+   assert(code != nullptr && code->is_nmethod(), "nmethod expected");
+   nmethod* nm = code->as_nmethod();
+ 
+-  address bl_destination = call_addr + displacement();
++  address bl_destination = raw_destination();
+   if (nm->stub_contains(bl_destination) &&
+       is_NativeCallTrampolineStub_at(bl_destination))
+     return bl_destination;
+@@ -371,7 +371,7 @@ void NativeJump::patch_verified_entry(address entry, address verified_entry, add
+ 
+   // Patch this nmethod atomically.
+   if (Assembler::reachable_from_branch_at(verified_entry, dest)) {
+-    ptrdiff_t disp = dest - verified_entry;
++    ptrdiff_t disp = lx_jit_to_rx(dest) - lx_jit_to_rx(verified_entry);
+     guarantee(disp < 1 << 27 && disp > - (1 << 27), "branch overflow");
+ 
+     unsigned int insn = (0b000101 << 26) | ((disp >> 2) & 0x3ffffff);
+@@ -392,7 +392,7 @@ void NativeGeneralJump::insert_unconditional(address code_pos, address entry) {
+   CodeBuffer cb(code_pos, instruction_size);
+   MacroAssembler a(&cb);
+ 
+-  a.movptr(rscratch1, (uintptr_t)entry);
++  a.movptr(rscratch1, (uintptr_t)lx_jit_to_rx(entry));
+   a.br(rscratch1);
+ 
+   ICache::invalidate_range(code_pos, instruction_size);
+@@ -408,7 +408,7 @@ address NativeCallTrampolineStub::destination(nmethod *nm) const {
+ }
+ 
+ void NativeCallTrampolineStub::set_destination(address new_destination) {
+-  set_ptr_at(data_offset, new_destination);
++  set_ptr_at(data_offset, lx_jit_to_rx(new_destination));
+   OrderAccess::release();
+ }
+ 
+diff --git a/src/hotspot/cpu/aarch64/nativeInst_aarch64.hpp b/src/hotspot/cpu/aarch64/nativeInst_aarch64.hpp
+index 0eb5ff815..a938414f4 100644
+--- a/src/hotspot/cpu/aarch64/nativeInst_aarch64.hpp
++++ b/src/hotspot/cpu/aarch64/nativeInst_aarch64.hpp
+@@ -146,12 +146,12 @@ class NativeInstruction {
+ };
+ 
+ inline NativeInstruction* nativeInstruction_at(address address) {
+-  return (NativeInstruction*)address;
++  return (NativeInstruction*)lx_jit_to_rw(address);
+ }
+ 
+ // The natural type of an AArch64 instruction is uint32_t
+ inline NativeInstruction* nativeInstruction_at(uint32_t* address) {
+-  return (NativeInstruction*)address;
++  return (NativeInstruction*)lx_jit_to_rw(address);
+ }
+ 
+ inline NativeCall* nativeCall_at(address address);
+@@ -174,11 +174,11 @@ class NativeCall: public NativeInstruction {
+   int displacement() const { return (int_at(displacement_offset) << 6) >> 4; }
+   address displacement_address() const { return addr_at(displacement_offset); }
+   address return_address() const { return addr_at(return_address_offset); }
+-  address raw_destination() const { return instruction_address() + displacement(); }
++  address raw_destination() const { return lx_jit_to_rw(lx_jit_to_rx(instruction_address()) + displacement()); }
+   address destination() const;
+ 
+   void set_destination(address dest) {
+-    int offset = dest - instruction_address();
++    int offset = lx_jit_to_rx(dest) - lx_jit_to_rx(instruction_address());
+     unsigned int insn = 0b100101 << 26;
+     assert((offset & 3) == 0, "should be");
+     offset >>= 2;
+@@ -195,7 +195,7 @@ class NativeCall: public NativeInstruction {
+   inline friend NativeCall* nativeCall_before(address return_address);
+ 
+   static bool is_call_before(address return_address) {
+-    return is_call_at(return_address - NativeCall::return_address_offset);
++    return is_call_at(lx_jit_to_rw(return_address) - NativeCall::return_address_offset);
+   }
+ 
+   // MT-safe patching of a call instruction.
+@@ -223,13 +223,13 @@ class NativeCall: public NativeInstruction {
+ };
+ 
+ inline NativeCall* nativeCall_at(address address) {
+-  NativeCall* call = (NativeCall*)(address - NativeCall::instruction_offset);
++  NativeCall* call = (NativeCall*)(lx_jit_to_rw(address) - NativeCall::instruction_offset);
+   DEBUG_ONLY(call->verify());
+   return call;
+ }
+ 
+ inline NativeCall* nativeCall_before(address return_address) {
+-  NativeCall* call = (NativeCall*)(return_address - NativeCall::return_address_offset);
++  NativeCall* call = (NativeCall*)(lx_jit_to_rw(return_address) - NativeCall::return_address_offset);
+   DEBUG_ONLY(call->verify());
+   return call;
+ }
+@@ -276,13 +276,13 @@ class NativeMovConstReg: public NativeInstruction {
+ };
+ 
+ inline NativeMovConstReg* nativeMovConstReg_at(address address) {
+-  NativeMovConstReg* test = (NativeMovConstReg*)(address - NativeMovConstReg::instruction_offset);
++  NativeMovConstReg* test = (NativeMovConstReg*)(lx_jit_to_rw(address) - NativeMovConstReg::instruction_offset);
+   DEBUG_ONLY(test->verify());
+   return test;
+ }
+ 
+ inline NativeMovConstReg* nativeMovConstReg_before(address address) {
+-  NativeMovConstReg* test = (NativeMovConstReg*)(address - NativeMovConstReg::instruction_size - NativeMovConstReg::instruction_offset);
++  NativeMovConstReg* test = (NativeMovConstReg*)(lx_jit_to_rw(address) - NativeMovConstReg::instruction_size - NativeMovConstReg::instruction_offset);
+   DEBUG_ONLY(test->verify());
+   return test;
+ }
+@@ -334,7 +334,7 @@ class NativeMovRegMem: public NativeInstruction {
+ };
+ 
+ inline NativeMovRegMem* nativeMovRegMem_at(address address) {
+-  NativeMovRegMem* test = (NativeMovRegMem*)(address - NativeMovRegMem::instruction_offset);
++  NativeMovRegMem* test = (NativeMovRegMem*)(lx_jit_to_rw(address) - NativeMovRegMem::instruction_offset);
+   DEBUG_ONLY(test->verify());
+   return test;
+ }
+@@ -366,7 +366,7 @@ class NativeJump: public NativeInstruction {
+ };
+ 
+ inline NativeJump* nativeJump_at(address address) {
+-  NativeJump* jump = (NativeJump*)(address - NativeJump::instruction_offset);
++  NativeJump* jump = (NativeJump*)(lx_jit_to_rw(address) - NativeJump::instruction_offset);
+   DEBUG_ONLY(jump->verify());
+   return jump;
+ }
+@@ -389,7 +389,7 @@ class NativeGeneralJump: public NativeJump {
+ };
+ 
+ inline NativeGeneralJump* nativeGeneralJump_at(address address) {
+-  NativeGeneralJump* jump = (NativeGeneralJump*)(address);
++  NativeGeneralJump* jump = (NativeGeneralJump*)lx_jit_to_rw(address);
+   DEBUG_ONLY(jump->verify());
+   return jump;
+ }
+@@ -454,6 +454,7 @@ inline bool is_NativeCallTrampolineStub_at(address addr) {
+ }
+ 
+ inline NativeCallTrampolineStub* nativeCallTrampolineStub_at(address addr) {
++  addr = lx_jit_to_rw(addr);
+   assert(is_NativeCallTrampolineStub_at(addr), "no call trampoline found");
+   return (NativeCallTrampolineStub*)addr;
+ }
+@@ -559,7 +560,7 @@ class NativePostCallNop: public NativeInstruction {
+ };
+ 
+ inline NativePostCallNop* nativePostCallNop_at(address address) {
+-  NativePostCallNop* nop = (NativePostCallNop*) address;
++  NativePostCallNop* nop = (NativePostCallNop*)lx_jit_to_rw(address);
+   if (nop->check()) {
+     return nop;
+   }
+diff --git a/src/hotspot/cpu/aarch64/stubRoutines_aarch64.hpp b/src/hotspot/cpu/aarch64/stubRoutines_aarch64.hpp
+index 4c942b9f8..76e843207 100644
+--- a/src/hotspot/cpu/aarch64/stubRoutines_aarch64.hpp
++++ b/src/hotspot/cpu/aarch64/stubRoutines_aarch64.hpp
+@@ -31,7 +31,7 @@
+ // extend it.
+ 
+ static bool    returns_to_call_stub(address return_pc)   {
+-  return return_pc == _call_stub_return_address;
++  return lx_jit_to_rw(return_pc) == lx_jit_to_rw(_call_stub_return_address);
+ }
+ 
+ // emit enum used to size per-blob code buffers
+@@ -72,7 +72,7 @@ class aarch64 {
+   // declare getters for arch-specific entries
+ 
+ #define DEFINE_ARCH_ENTRY_GETTER(arch, blob_name, stub_name, field_name, getter_name) \
+-  static address getter_name() { return STUB_FIELD_NAME(field_name) ; }
++  static address getter_name() { return lx_jit_to_rx(STUB_FIELD_NAME(field_name)) ; }
+ 
+ #define DEFINE_ARCH_ENTRY_GETTER_INIT(arch, blob_name, stub_name, field_name, getter_name, init_function) \
+   DEFINE_ARCH_ENTRY_GETTER(arch, blob_name, stub_name, field_name, getter_name)
+diff --git a/src/hotspot/cpu/aarch64/templateTable_aarch64.cpp b/src/hotspot/cpu/aarch64/templateTable_aarch64.cpp
+index cb588adb6..8a4b12757 100644
+--- a/src/hotspot/cpu/aarch64/templateTable_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/templateTable_aarch64.cpp
+@@ -759,7 +759,7 @@ void TemplateTable::index_check(Register array, Register index)
+   __ br(Assembler::LO, ok);
+     // ??? convention: move array into r3 for exception message
+   __ mov(r3, array);
+-  __ mov(rscratch1, Interpreter::_throw_ArrayIndexOutOfBoundsException_entry);
++  __ mov(rscratch1, lx_jit_to_rx(Interpreter::_throw_ArrayIndexOutOfBoundsException_entry));
+   __ br(rscratch1);
+   __ bind(ok);
+ }
+@@ -1387,7 +1387,7 @@ void TemplateTable::idiv()
+   // explicitly check for div0
+   Label no_div0;
+   __ cbnzw(r0, no_div0);
+-  __ mov(rscratch1, Interpreter::_throw_ArithmeticException_entry);
++  __ mov(rscratch1, lx_jit_to_rx(Interpreter::_throw_ArithmeticException_entry));
+   __ br(rscratch1);
+   __ bind(no_div0);
+   __ pop_i(r1);
+@@ -1401,7 +1401,7 @@ void TemplateTable::irem()
+   // explicitly check for div0
+   Label no_div0;
+   __ cbnzw(r0, no_div0);
+-  __ mov(rscratch1, Interpreter::_throw_ArithmeticException_entry);
++  __ mov(rscratch1, lx_jit_to_rx(Interpreter::_throw_ArithmeticException_entry));
+   __ br(rscratch1);
+   __ bind(no_div0);
+   __ pop_i(r1);
+@@ -1422,7 +1422,7 @@ void TemplateTable::ldiv()
+   // explicitly check for div0
+   Label no_div0;
+   __ cbnz(r0, no_div0);
+-  __ mov(rscratch1, Interpreter::_throw_ArithmeticException_entry);
++  __ mov(rscratch1, lx_jit_to_rx(Interpreter::_throw_ArithmeticException_entry));
+   __ br(rscratch1);
+   __ bind(no_div0);
+   __ pop_l(r1);
+@@ -1436,7 +1436,7 @@ void TemplateTable::lrem()
+   // explicitly check for div0
+   Label no_div0;
+   __ cbnz(r0, no_div0);
+-  __ mov(rscratch1, Interpreter::_throw_ArithmeticException_entry);
++  __ mov(rscratch1, lx_jit_to_rx(Interpreter::_throw_ArithmeticException_entry));
+   __ br(rscratch1);
+   __ bind(no_div0);
+   __ pop_l(r1);
+diff --git a/src/hotspot/cpu/aarch64/upcallLinker_aarch64.cpp b/src/hotspot/cpu/aarch64/upcallLinker_aarch64.cpp
+index 7a0e5aaf3..5509dda93 100644
+--- a/src/hotspot/cpu/aarch64/upcallLinker_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/upcallLinker_aarch64.cpp
+@@ -338,5 +338,5 @@ address UpcallLinker::make_upcall_stub(jobject receiver, Symbol* signature,
+   }
+ #endif
+ 
+-  return blob->code_begin();
++  return lx_jit_to_rx(blob->code_begin());
+ }
+diff --git a/src/hotspot/cpu/aarch64/vtableStubs_aarch64.cpp b/src/hotspot/cpu/aarch64/vtableStubs_aarch64.cpp
+index 714904ab3..d2b4f9361 100644
+--- a/src/hotspot/cpu/aarch64/vtableStubs_aarch64.cpp
++++ b/src/hotspot/cpu/aarch64/vtableStubs_aarch64.cpp
+@@ -28,6 +28,7 @@
+ #include "code/aotCodeCache.hpp"
+ #include "code/compiledIC.hpp"
+ #include "code/vtableStubs.hpp"
++#include "compiler/compiler_globals.hpp"
+ #include "interp_masm_aarch64.hpp"
+ #include "memory/resourceArea.hpp"
+ #include "oops/instanceKlass.hpp"
+@@ -49,7 +50,7 @@ extern "C" void bad_compiled_vtable_index(JavaThread* thread, oop receiver, int
+ 
+ VtableStub* VtableStubs::create_vtable_stub(int vtable_index) {
+   // Read "A word on VtableStub sizing" in share/code/vtableStubs.hpp for details on stub sizing.
+-  const int stub_code_length = code_size_limit(true);
++  const int stub_code_length = code_size_limit(true) + 32;
+   VtableStub* s = new(stub_code_length) VtableStub(true, vtable_index);
+   // Can be null if there is no free space in the code cache.
+   if (s == nullptr) {
+@@ -77,6 +78,12 @@ VtableStub* VtableStubs::create_vtable_stub(int vtable_index) {
+   // get receiver (need to skip return address on top of stack)
+   assert(VtableStub::receiver_location() == j_rarg0->as_VMReg(), "receiver expected in j_rarg0");
+ 
++  if (!ImplicitNullChecks) {
++    Label ok;
++    __ cbnz(j_rarg0, ok);
++    __ far_jump(RuntimeAddress(SharedRuntime::throw_NullPointerException_at_call_entry()));
++    __ bind(ok);
++  }
+   // get receiver klass
+   address npe_addr = __ pc();
+   __ load_klass(r16, j_rarg0);
+@@ -139,7 +146,7 @@ VtableStub* VtableStubs::create_vtable_stub(int vtable_index) {
+ 
+ VtableStub* VtableStubs::create_itable_stub(int itable_index) {
+   // Read "A word on VtableStub sizing" in share/code/vtableStubs.hpp for details on stub sizing.
+-  const int stub_code_length = code_size_limit(false);
++  const int stub_code_length = code_size_limit(false) + 32;
+   VtableStub* s = new(stub_code_length) VtableStub(false, itable_index);
+   // Can be null if there is no free space in the code cache.
+   if (s == nullptr) {
+@@ -185,6 +192,12 @@ VtableStub* VtableStubs::create_itable_stub(int itable_index) {
+   __ ldr(resolved_klass_reg, Address(icdata_reg, CompiledICData::itable_refc_klass_offset()));
+   __ ldr(holder_klass_reg,   Address(icdata_reg, CompiledICData::itable_defc_klass_offset()));
+ 
++  if (!ImplicitNullChecks) {
++    Label ok;
++    __ cbnz(j_rarg0, ok);
++    __ far_jump(RuntimeAddress(SharedRuntime::throw_NullPointerException_at_call_entry()));
++    __ bind(ok);
++  }
+   start_pc = __ pc();
+ 
+   // get receiver klass (also an implicit null-check)
+diff --git a/src/hotspot/os/linux/os_linux.cpp b/src/hotspot/os/linux/os_linux.cpp
+index 4469e7d26..b77b04e2b 100644
+--- a/src/hotspot/os/linux/os_linux.cpp
++++ b/src/hotspot/os/linux/os_linux.cpp
+@@ -3044,6 +3044,11 @@ static void warn_fail_commit_memory(char* addr, size_t size,
+ //       left at the time of mmap(). This could be a potential
+ //       problem.
+ int os::Linux::commit_memory_impl(char* addr, size_t size, bool exec) {
++#if defined(MUSL_LIBC) && defined(AARCH64)
++  if (lx_jit_is_rw(addr)) {
++    return 0;
++  }
++#endif
+   int prot = exec ? PROT_READ|PROT_WRITE|PROT_EXEC : PROT_READ|PROT_WRITE;
+   uintptr_t res = (uintptr_t) ::mmap(addr, size, prot,
+                                      MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS, -1, 0);
+@@ -3598,6 +3603,11 @@ struct bitmask* os::Linux::_numa_membind_bitmask;
+ struct bitmask* os::Linux::_numa_cpunodebind_bitmask;
+ 
+ bool os::pd_uncommit_memory(char* addr, size_t size, bool exec) {
++#if defined(MUSL_LIBC) && defined(AARCH64)
++  if (lx_jit_is_rw(addr)) {
++    return true;
++  }
++#endif
+   uintptr_t res = (uintptr_t) ::mmap(addr, size, PROT_NONE,
+                                      MAP_PRIVATE|MAP_FIXED|MAP_NORESERVE|MAP_ANONYMOUS, -1, 0);
+   if (res == (uintptr_t) MAP_FAILED) {
+@@ -3827,10 +3837,21 @@ static int anon_munmap(char * addr, size_t size) {
+ }
+ 
+ char* os::pd_reserve_memory(size_t bytes, bool exec) {
++#if defined(MUSL_LIBC) && defined(AARCH64)
++  if (exec) {
++    char* jit = lx_jit_reserve_arena(bytes);
++    if (jit != nullptr) return jit;
++  }
++#endif
+   return anon_mmap(nullptr, bytes);
+ }
+ 
+ bool os::pd_release_memory(char* addr, size_t size) {
++#if defined(MUSL_LIBC) && defined(AARCH64)
++  if (lx_jit_is_rw(addr)) {
++    return true;
++  }
++#endif
+   return anon_munmap(addr, size);
+ }
+ 
+@@ -4321,6 +4342,12 @@ char* os::pd_attempt_map_memory_to_file_at(char* requested_addr, size_t bytes, i
+ // available (and not reserved for something else).
+ 
+ char* os::pd_attempt_reserve_memory_at(char* requested_addr, size_t bytes, bool exec) {
++#if defined(MUSL_LIBC) && defined(AARCH64)
++  if (exec) {
++    char* jit = lx_jit_reserve_arena(bytes);
++    if (jit != nullptr) return jit;
++  }
++#endif
+   // Assert only that the size is a multiple of the page size, since
+   // that's all that mmap requires, and since that's all we really know
+   // about at this low abstraction level.  If we need higher alignment,
+diff --git a/src/hotspot/os_cpu/linux_aarch64/icache_linux_aarch64.hpp b/src/hotspot/os_cpu/linux_aarch64/icache_linux_aarch64.hpp
+index 957be2667..b2724bab4 100644
+--- a/src/hotspot/os_cpu/linux_aarch64/icache_linux_aarch64.hpp
++++ b/src/hotspot/os_cpu/linux_aarch64/icache_linux_aarch64.hpp
+@@ -34,10 +34,18 @@ class ICache : public AbstractICache {
+  public:
+   static void initialize(int phase);
+   static void invalidate_word(address addr) {
++#if defined(MUSL_LIBC) && defined(AARCH64)
++    lx_jit_flush_range(addr, 4);
++#else
+     __builtin___clear_cache((char *)addr, (char *)(addr + 4));
++#endif
+   }
+   static void invalidate_range(address start, int nbytes) {
++#if defined(MUSL_LIBC) && defined(AARCH64)
++    if (nbytes > 0) lx_jit_flush_range(start, (size_t)nbytes);
++#else
+     __builtin___clear_cache((char *)start, (char *)(start + nbytes));
++#endif
+   }
+ };
+ 
+diff --git a/src/hotspot/os_cpu/linux_aarch64/safefetch_linux_aarch64.S b/src/hotspot/os_cpu/linux_aarch64/safefetch_linux_aarch64.S
+index ffffb7550..eb8cef181 100644
+--- a/src/hotspot/os_cpu/linux_aarch64/safefetch_linux_aarch64.S
++++ b/src/hotspot/os_cpu/linux_aarch64/safefetch_linux_aarch64.S
+@@ -30,9 +30,23 @@
+     #  x0 : address
+     #  x1 : defaultval
+ DECLARE_FUNC(SafeFetch32_impl):
++#ifdef MUSL_LIBC
++    stp      x29, x30, [sp, #-32]!
++    stp      x0, x1, [sp, #16]
++    mov      x1, #4
++    bl       lx_safefetch_can_read
++    cbz      w0, 1f
++    ldp      x0, x1, [sp, #16]
++    ldp      x29, x30, [sp], #32
++#endif
+ DECLARE_FUNC(_SafeFetch32_fault):
+     ldr      w0, [x0]
+     ret
++#ifdef MUSL_LIBC
++1:
++    ldp      x0, x1, [sp, #16]
++    ldp      x29, x30, [sp], #32
++#endif
+ DECLARE_FUNC(_SafeFetch32_continuation):
+     mov      x0, x1
+     ret
+@@ -42,9 +56,23 @@ DECLARE_FUNC(_SafeFetch32_continuation):
+     #  x1 : address
+     #  x0 : defaultval
+ DECLARE_FUNC(SafeFetchN_impl):
++#ifdef MUSL_LIBC
++    stp      x29, x30, [sp, #-32]!
++    stp      x0, x1, [sp, #16]
++    mov      x1, #8
++    bl       lx_safefetch_can_read
++    cbz      w0, 2f
++    ldp      x0, x1, [sp, #16]
++    ldp      x29, x30, [sp], #32
++#endif
+ DECLARE_FUNC(_SafeFetchN_fault):
+     ldr      x0, [x0]
+     ret
++#ifdef MUSL_LIBC
++2:
++    ldp      x0, x1, [sp, #16]
++    ldp      x29, x30, [sp], #32
++#endif
+ DECLARE_FUNC(_SafeFetchN_continuation):
+     mov      x0, x1
+     ret
+diff --git a/src/hotspot/share/asm/assembler.cpp b/src/hotspot/share/asm/assembler.cpp
+index d415ddf00..2ccb5487e 100644
+--- a/src/hotspot/share/asm/assembler.cpp
++++ b/src/hotspot/share/asm/assembler.cpp
+@@ -244,6 +244,7 @@ bool MacroAssembler::needs_explicit_null_check(intptr_t offset) {
+   // and may lie outside of the zero-trapping page, and thus we need to ensure we're forcing
+   // an explicit null check for -1.
+ 
++  if (!ImplicitNullChecks) return true;
+   // Check if offset is outside of [0, os::vm_page_size()]
+   return offset < 0 || offset >= static_cast<intptr_t>(os::vm_page_size());
+ }
+diff --git a/src/hotspot/share/c1/c1_Runtime1.cpp b/src/hotspot/share/c1/c1_Runtime1.cpp
+index 57d22a383..84ba85337 100644
+--- a/src/hotspot/share/c1/c1_Runtime1.cpp
++++ b/src/hotspot/share/c1/c1_Runtime1.cpp
+@@ -700,7 +700,7 @@ address Runtime1::exception_handler_for_pc(JavaThread* current) {
+   }
+ 
+   assert(continuation != nullptr, "no handler found");
+-  return continuation;
++  return lx_jit_to_rx(continuation);
+ }
+ 
+ 
+diff --git a/src/hotspot/share/c1/c1_Runtime1.hpp b/src/hotspot/share/c1/c1_Runtime1.hpp
+index 9912b6b51..306f1941d 100644
+--- a/src/hotspot/share/c1/c1_Runtime1.hpp
++++ b/src/hotspot/share/c1/c1_Runtime1.hpp
+@@ -139,7 +139,7 @@ class Runtime1: public AllStatic {
+ 
+   // stubs
+   static CodeBlob* blob_for (C1StubId id);
+-  static address   entry_for(C1StubId id)          { return blob_for(id)->code_begin(); }
++  static address   entry_for(C1StubId id)          { return lx_jit_to_rx(blob_for(id)->code_begin()); }
+   static const char* name_for (C1StubId id);
+   static const char* name_for_address(address entry);
+ 
+diff --git a/src/hotspot/share/code/codeBlob.cpp b/src/hotspot/share/code/codeBlob.cpp
+index 96b9d8c0e..1875e3287 100644
+--- a/src/hotspot/share/code/codeBlob.cpp
++++ b/src/hotspot/share/code/codeBlob.cpp
+@@ -233,7 +233,7 @@ void CodeBlob::set_oop_maps(OopMapSet* p) {
+ 
+ const ImmutableOopMap* CodeBlob::oop_map_for_return_address(address return_address) const {
+   assert(_oop_maps != nullptr, "nope");
+-  return _oop_maps->find_map_at_offset((intptr_t) return_address - (intptr_t) code_begin());
++  return _oop_maps->find_map_at_offset((intptr_t) lx_jit_to_rw(return_address) - (intptr_t) code_begin());
+ }
+ 
+ void CodeBlob::print_code_on(outputStream* st) {
+diff --git a/src/hotspot/share/code/codeBlob.hpp b/src/hotspot/share/code/codeBlob.hpp
+index 118594c9e..cb79c1720 100644
+--- a/src/hotspot/share/code/codeBlob.hpp
++++ b/src/hotspot/share/code/codeBlob.hpp
+@@ -258,10 +258,10 @@ class CodeBlob {
+   }
+ 
+   // Containment
+-  bool blob_contains(address addr) const         { return header_begin()       <= addr && addr < blob_end();       }
+-  bool code_contains(address addr) const         { return code_begin()         <= addr && addr < code_end();       }
+-  bool contains(address addr) const              { return content_begin()      <= addr && addr < content_end();    }
+-  bool is_frame_complete_at(address addr) const  { return _frame_complete_offset != CodeOffsets::frame_never_safe &&
++  bool blob_contains(address addr) const         { addr = lx_jit_to_rw(addr); return header_begin()  <= addr && addr < blob_end();    }
++  bool code_contains(address addr) const         { addr = lx_jit_to_rw(addr); return code_begin()    <= addr && addr < code_end();    }
++  bool contains(address addr) const              { addr = lx_jit_to_rw(addr); return content_begin() <= addr && addr < content_end(); }
++  bool is_frame_complete_at(address addr) const  { addr = lx_jit_to_rw(addr); return _frame_complete_offset != CodeOffsets::frame_never_safe &&
+                                                           code_contains(addr) && addr >= code_begin() + _frame_complete_offset; }
+   int frame_complete_offset() const              { return _frame_complete_offset; }
+ 
+@@ -470,7 +470,7 @@ class RuntimeStub: public RuntimeBlob {
+ 
+   static void free(RuntimeStub* stub) { RuntimeBlob::free(stub); }
+ 
+-  address entry_point() const         { return code_begin(); }
++  address entry_point() const         { return lx_jit_to_rx(code_begin()); }
+ 
+   void print_on_impl(outputStream* st) const;
+   void print_value_on_impl(outputStream* st) const;
+@@ -510,7 +510,7 @@ class SingletonBlob: public RuntimeBlob {
+    : RuntimeBlob(name, kind, cb, size, header_size, CodeOffsets::frame_never_safe, frame_size, oop_maps)
+   {};
+ 
+-  address entry_point()                          { return code_begin(); }
++  address entry_point()                          { return lx_jit_to_rx(code_begin()); }
+ 
+   void print_on_impl(outputStream* st) const;
+   void print_value_on_impl(outputStream* st) const;
+@@ -569,9 +569,9 @@ class DeoptimizationBlob: public SingletonBlob {
+     int         frame_size
+   );
+ 
+-  address unpack() const                         { return code_begin() + _unpack_offset;           }
+-  address unpack_with_exception() const          { return code_begin() + _unpack_with_exception;   }
+-  address unpack_with_reexecution() const        { return code_begin() + _unpack_with_reexecution; }
++  address unpack() const                         { return lx_jit_to_rx(code_begin() + _unpack_offset);           }
++  address unpack_with_exception() const          { return lx_jit_to_rx(code_begin() + _unpack_with_exception);   }
++  address unpack_with_reexecution() const        { return lx_jit_to_rx(code_begin() + _unpack_with_reexecution); }
+ 
+   // Alternate entry point for C1 where the exception and issuing pc
+   // are in JavaThread::_exception_oop and JavaThread::_exception_pc
+@@ -582,7 +582,7 @@ class DeoptimizationBlob: public SingletonBlob {
+     _unpack_with_exception_in_tls = offset;
+     assert(code_contains(code_begin() + _unpack_with_exception_in_tls), "must be PC inside codeblob");
+   }
+-  address unpack_with_exception_in_tls() const   { return code_begin() + _unpack_with_exception_in_tls; }
++  address unpack_with_exception_in_tls() const   { return lx_jit_to_rx(code_begin() + _unpack_with_exception_in_tls); }
+ 
+ #if INCLUDE_JVMCI
+   // Offsets when JVMCI calls uncommon_trap.
+@@ -590,13 +590,13 @@ class DeoptimizationBlob: public SingletonBlob {
+     _uncommon_trap_offset = offset;
+     assert(contains(code_begin() + _uncommon_trap_offset), "must be PC inside codeblob");
+   }
+-  address uncommon_trap() const                  { return code_begin() + _uncommon_trap_offset; }
++  address uncommon_trap() const                  { return lx_jit_to_rx(code_begin() + _uncommon_trap_offset); }
+ 
+   void set_implicit_exception_uncommon_trap_offset(int offset) {
+     _implicit_exception_uncommon_trap_offset = offset;
+     assert(contains(code_begin() + _implicit_exception_uncommon_trap_offset), "must be PC inside codeblob");
+   }
+-  address implicit_exception_uncommon_trap() const { return code_begin() + _implicit_exception_uncommon_trap_offset; }
++  address implicit_exception_uncommon_trap() const { return lx_jit_to_rx(code_begin() + _implicit_exception_uncommon_trap_offset); }
+ #endif // INCLUDE_JVMCI
+ 
+   void print_value_on_impl(outputStream* st) const;
+diff --git a/src/hotspot/share/code/codeCache.cpp b/src/hotspot/share/code/codeCache.cpp
+index 491b4e5d0..0784878c9 100644
+--- a/src/hotspot/share/code/codeCache.cpp
++++ b/src/hotspot/share/code/codeCache.cpp
+@@ -657,6 +657,7 @@ void CodeCache::commit(CodeBlob* cb) {
+ }
+ 
+ bool CodeCache::contains(void *p) {
++  p = (void*)lx_jit_to_rw((address)p);
+   // S390 uses contains() in current_frame(), which is used before
+   // code cache initialization if NativeMemoryTracking=detail is set.
+   S390_ONLY(if (_heaps == nullptr) return false;)
+@@ -676,6 +677,7 @@ bool CodeCache::contains(nmethod *nm) {
+ // This method is safe to call without holding the CodeCache_lock. It only depends on the _segmap to contain
+ // valid indices, which it will always do, as long as the CodeBlob is not in the process of being recycled.
+ CodeBlob* CodeCache::find_blob(void* start) {
++  start = (void*)lx_jit_to_rw((address)start);
+   // NMT can walk the stack before code cache is created
+   if (_heaps != nullptr) {
+     CodeHeap* heap = get_code_heap_containing(start);
+diff --git a/src/hotspot/share/code/codeCache.inline.hpp b/src/hotspot/share/code/codeCache.inline.hpp
+index 1f7511940..c383140cd 100644
+--- a/src/hotspot/share/code/codeCache.inline.hpp
++++ b/src/hotspot/share/code/codeCache.inline.hpp
+@@ -35,6 +35,7 @@ inline CodeBlob* CodeCache::find_blob_fast(void* pc) {
+ }
+ 
+ inline CodeBlob* CodeCache::find_blob_and_oopmap(void* pc, int& slot) {
++  pc = (void*)lx_jit_to_rw((address)pc);
+   NativePostCallNop* nop = nativePostCallNop_at((address) pc);
+   CodeBlob* cb;
+   int offset;
+@@ -50,6 +51,7 @@ inline CodeBlob* CodeCache::find_blob_and_oopmap(void* pc, int& slot) {
+ }
+ 
+ inline int CodeCache::find_oopmap_slot_fast(void* pc) {
++  pc = (void*)lx_jit_to_rw((address)pc);
+   NativePostCallNop* nop = nativePostCallNop_at((address) pc);
+   int oopmap_slot;
+   int cb_offset;
+diff --git a/src/hotspot/share/code/compiledIC.cpp b/src/hotspot/share/code/compiledIC.cpp
+index 2547b8711..6d575281d 100644
+--- a/src/hotspot/share/code/compiledIC.cpp
++++ b/src/hotspot/share/code/compiledIC.cpp
+@@ -393,6 +393,7 @@ bool CompiledDirectCall::is_call_to_compiled() const {
+ }
+ 
+ address CompiledDirectCall::find_stub_for(address instruction) {
++  instruction = lx_jit_to_rw(instruction);
+   // Find reloc. information containing this call-site
+   RelocIterator iter((nmethod*)nullptr, instruction);
+   while (iter.next()) {
+diff --git a/src/hotspot/share/code/nmethod.cpp b/src/hotspot/share/code/nmethod.cpp
+index 4d39b715f..ca26d70d5 100644
+--- a/src/hotspot/share/code/nmethod.cpp
++++ b/src/hotspot/share/code/nmethod.cpp
+@@ -585,6 +585,7 @@ void nmethod::clean_exception_cache() {
+ // public method for accessing the exception cache
+ // These are the public access methods.
+ address nmethod::handler_for_exception_and_pc(Handle exception, address pc) {
++  pc = lx_jit_to_rw(pc);
+   // We never grab a lock to read the exception cache, so we may
+   // have false negatives. This is okay, as it can only happen during
+   // the first few exception lookups for a given nmethod.
+@@ -600,6 +601,8 @@ address nmethod::handler_for_exception_and_pc(Handle exception, address pc) {
+ }
+ 
+ void nmethod::add_handler_for_exception_and_pc(Handle exception, address pc, address handler) {
++  pc = lx_jit_to_rw(pc);
++  handler = lx_jit_to_rx(handler);
+   // There are potential race conditions during exception cache updates, so we
+   // must own the ExceptionCache_lock before doing ANY modifications. Because
+   // we don't lock during reads, it is possible to have several threads attempt
+@@ -945,7 +948,7 @@ void nmethod::cleanup_inline_caches_impl(bool unloading_occurred, bool clean_all
+ address nmethod::continuation_for_implicit_exception(address pc, bool for_div0_check) {
+   // Exception happened outside inline-cache check code => we are inside
+   // an active nmethod => use cpc to determine a return address
+-  int exception_offset = int(pc - code_begin());
++  int exception_offset = int(lx_jit_to_rw(pc) - code_begin());
+   int cont_offset = ImplicitExceptionTable(this).continuation_offset( exception_offset );
+ #ifdef ASSERT
+   if (cont_offset == 0) {
+@@ -980,7 +983,7 @@ address nmethod::continuation_for_implicit_exception(address pc, bool for_div0_c
+     ShouldNotReachHere();
+ #endif
+   }
+-  return code_begin() + cont_offset;
++  return lx_jit_to_rx(code_begin() + cont_offset);
+ }
+ 
+ class HasEvolDependency : public MetadataClosure {
+@@ -1447,7 +1450,7 @@ nmethod::nmethod(
+ 
+     init_defaults(code_buffer, offsets);
+ 
+-    _osr_entry_point = code_begin() + offsets->value(CodeOffsets::OSR_Entry);
++    _osr_entry_point = lx_jit_to_rx(code_begin() + offsets->value(CodeOffsets::OSR_Entry));
+     _entry_bci       = entry_bci;
+     _compile_id      = compile_id;
+     _comp_level      = comp_level;
+diff --git a/src/hotspot/share/code/nmethod.hpp b/src/hotspot/share/code/nmethod.hpp
+index 35adb8473..cee44958e 100644
+--- a/src/hotspot/share/code/nmethod.hpp
++++ b/src/hotspot/share/code/nmethod.hpp
+@@ -357,7 +357,7 @@ class nmethod : public CodeBlob {
+ 
+   PcDesc* find_pc_desc(address pc, bool approximate) {
+     if (_pc_desc_container == nullptr) return nullptr; // native method
+-    return _pc_desc_container->find_pc_desc(pc, approximate, code_begin(), scopes_pcs_begin(), scopes_pcs_end());
++    return _pc_desc_container->find_pc_desc(lx_jit_to_rw(pc), approximate, code_begin(), scopes_pcs_begin(), scopes_pcs_end());
+   }
+ 
+   // STW two-phase nmethod root processing helpers.
+@@ -667,12 +667,12 @@ class nmethod : public CodeBlob {
+   int total_size() const;
+ 
+   // Containment
+-  bool consts_contains         (address addr) const { return consts_begin       () <= addr && addr < consts_end       (); }
++  bool consts_contains         (address addr) const { addr = lx_jit_to_rw(addr); return consts_begin       () <= addr && addr < consts_end       (); }
+   // Returns true if a given address is in the 'insts' section. The method
+   // insts_contains_inclusive() is end-inclusive.
+-  bool insts_contains          (address addr) const { return insts_begin        () <= addr && addr < insts_end        (); }
+-  bool insts_contains_inclusive(address addr) const { return insts_begin        () <= addr && addr <= insts_end       (); }
+-  bool stub_contains           (address addr) const { return stub_begin         () <= addr && addr < stub_end         (); }
++  bool insts_contains          (address addr) const { addr = lx_jit_to_rw(addr); return insts_begin        () <= addr && addr < insts_end        (); }
++  bool insts_contains_inclusive(address addr) const { addr = lx_jit_to_rw(addr); return insts_begin        () <= addr && addr <= insts_end       (); }
++  bool stub_contains           (address addr) const { addr = lx_jit_to_rw(addr); return stub_begin         () <= addr && addr < stub_end         (); }
+   bool oops_contains           (oop*    addr) const { return oops_begin         () <= addr && addr < oops_end         (); }
+   bool metadata_contains       (Metadata** addr) const { return metadata_begin  () <= addr && addr < metadata_end     (); }
+   bool scopes_data_contains    (address addr) const { return scopes_data_begin  () <= addr && addr < scopes_data_end  (); }
+@@ -834,6 +834,7 @@ class nmethod : public CodeBlob {
+   const char* state() const;
+ 
+   bool inlinecache_check_contains(address addr) const {
++    addr = lx_jit_to_rw(addr);
+     return (addr >= code_begin() && addr < verified_entry_point());
+   }
+ 
+diff --git a/src/hotspot/share/code/nmethod.inline.hpp b/src/hotspot/share/code/nmethod.inline.hpp
+index 1e556b682..37d2e37f0 100644
+--- a/src/hotspot/share/code/nmethod.inline.hpp
++++ b/src/hotspot/share/code/nmethod.inline.hpp
+@@ -34,11 +34,11 @@
+ inline bool nmethod::is_deopt_pc(address pc) { return is_deopt_entry(pc) || is_deopt_mh_entry(pc); }
+ 
+ inline bool nmethod::is_deopt_entry(address pc) {
+-  return pc == deopt_handler_begin();
++  return lx_jit_to_rw(pc) == deopt_handler_begin();
+ }
+ 
+ inline bool nmethod::is_deopt_mh_entry(address pc) {
+-  return pc == deopt_mh_handler_begin();
++  return lx_jit_to_rw(pc) == deopt_mh_handler_begin();
+ }
+ 
+ // class ExceptionCache methods
+diff --git a/src/hotspot/share/code/relocInfo.cpp b/src/hotspot/share/code/relocInfo.cpp
+index 8fc22596d..44e193893 100644
+--- a/src/hotspot/share/code/relocInfo.cpp
++++ b/src/hotspot/share/code/relocInfo.cpp
+@@ -149,6 +149,8 @@ void RelocIterator::initialize(nmethod* nm, address begin, address limit) {
+   _section_end  [CodeBuffer::SECT_INSTS ] = nm->insts_end()   ;
+   _section_end  [CodeBuffer::SECT_STUBS ] = nm->stub_end()    ;
+ 
++  begin = lx_jit_to_rw(begin);
++  limit = lx_jit_to_rw(limit);
+   assert(!has_current(), "just checking");
+   assert(begin == nullptr || begin >= nm->code_begin(), "in bounds");
+   assert(limit == nullptr || limit <= nm->code_end(),   "in bounds");
+@@ -791,6 +793,9 @@ void internal_word_Relocation::fix_relocation_after_move(const CodeBuffer* src,
+   if (target == nullptr) {
+     target = new_addr_for(this->target(), src, dest);
+   }
++  if (addr_in_const()) {
++    target = lx_jit_to_rx(target);
++  }
+   set_value(target);
+ }
+ 
+@@ -807,7 +812,7 @@ address internal_word_Relocation::target() {
+   address target = _target;
+   if (target == nullptr) {
+     if (addr_in_const()) {
+-      target = *(address*)addr();
++      target = lx_jit_to_rw(*(address*)addr());
+     } else {
+       target = pd_get_address_from_code();
+     }
+diff --git a/src/hotspot/share/code/vtableStubs.cpp b/src/hotspot/share/code/vtableStubs.cpp
+index 00826f820..ca76c220a 100644
+--- a/src/hotspot/share/code/vtableStubs.cpp
++++ b/src/hotspot/share/code/vtableStubs.cpp
+@@ -240,7 +240,7 @@ address VtableStubs::find_stub(bool is_vtable_stub, int vtable_index) {
+       }
+     }
+   }
+-  return s->entry_point();
++  return lx_jit_to_rx(s->entry_point());
+ }
+ 
+ 
+@@ -252,6 +252,7 @@ inline uint VtableStubs::hash(bool is_vtable_stub, int vtable_index){
+ 
+ 
+ inline uint VtableStubs::unsafe_hash(address entry_point) {
++  entry_point = lx_jit_to_rw(entry_point);
+   // The entrypoint may or may not be a VtableStub. Generate a hash as if it was.
+   address vtable_stub_addr = entry_point - VtableStub::entry_offset();
+   assert(CodeCache::contains(vtable_stub_addr), "assumed to always be the case");
+@@ -285,6 +286,7 @@ void VtableStubs::enter(bool is_vtable_stub, int vtable_index, VtableStub* s) {
+ }
+ 
+ VtableStub* VtableStubs::entry_point(address pc) {
++  pc = lx_jit_to_rw(pc);
+   // The pc may or may not be the entry point for a VtableStub. Use unsafe_hash
+   // to generate the hash that would have been used if it was. The lookup in the
+   // _table will only succeed if there is a VtableStub with an entry point at
+@@ -304,6 +306,7 @@ bool VtableStubs::contains(address pc) {
+ 
+ 
+ VtableStub* VtableStubs::stub_containing(address pc) {
++  pc = lx_jit_to_rw(pc);
+   for (int i = 0; i < N; i++) {
+     for (VtableStub* s = Atomic::load_acquire(&_table[i]); s != nullptr; s = s->next()) {
+       if (s->contains(pc)) return s;
+diff --git a/src/hotspot/share/code/vtableStubs.hpp b/src/hotspot/share/code/vtableStubs.hpp
+index 06acd8f25..6960b49c3 100644
+--- a/src/hotspot/share/code/vtableStubs.hpp
++++ b/src/hotspot/share/code/vtableStubs.hpp
+@@ -155,7 +155,7 @@ class VtableStub {
+   bool matches(bool is_vtable_stub, int index) const {
+     return _index == index && this->is_vtable_stub() == is_vtable_stub;
+   }
+-  bool contains(address pc) const                { return code_begin() <= pc && pc < code_end(); }
++  bool contains(address pc) const                { pc = lx_jit_to_rw(pc); return code_begin() <= pc && pc < code_end(); }
+ 
+  private:
+   void set_exception_points(address npe_addr, address ame_addr) {
+diff --git a/src/hotspot/share/interpreter/abstractInterpreter.cpp b/src/hotspot/share/interpreter/abstractInterpreter.cpp
+index ad39169bc..49e9a6a3c 100644
+--- a/src/hotspot/share/interpreter/abstractInterpreter.cpp
++++ b/src/hotspot/share/interpreter/abstractInterpreter.cpp
+@@ -238,7 +238,7 @@ void AbstractInterpreter::set_entry_for_kind(MethodKind kind, address entry) {
+   assert(kind >= method_handle_invoke_FIRST &&
+          kind <= method_handle_invoke_LAST, "late initialization only for MH entry points");
+   assert(_entry_table[kind] == _entry_table[abstract], "previous value must be AME entry");
+-  _entry_table[kind] = entry;
++  _entry_table[kind] = lx_jit_to_rx(entry);
+ }
+ 
+ // Return true if the interpreter can prove that the given bytecode has
+diff --git a/src/hotspot/share/interpreter/abstractInterpreter.hpp b/src/hotspot/share/interpreter/abstractInterpreter.hpp
+index a3e93aa0a..39c63841e 100644
+--- a/src/hotspot/share/interpreter/abstractInterpreter.hpp
++++ b/src/hotspot/share/interpreter/abstractInterpreter.hpp
+@@ -137,7 +137,7 @@ class AbstractInterpreter: AllStatic {
+ 
+   // Method activation
+   static MethodKind method_kind(const methodHandle& m);
+-  static address    entry_for_kind(MethodKind k)                { assert(0 <= k && k < number_of_method_entries, "illegal kind"); return _entry_table[k]; }
++  static address    entry_for_kind(MethodKind k)                { assert(0 <= k && k < number_of_method_entries, "illegal kind"); return lx_jit_to_rx(_entry_table[k]); }
+   static address    entry_for_method(const methodHandle& m)     { return entry_for_kind(method_kind(m)); }
+ 
+   // used for bootstrapping method handles:
+@@ -179,7 +179,7 @@ class AbstractInterpreter: AllStatic {
+   static address deopt_entry(TosState state, int length) { ShouldNotReachHere(); return nullptr; }
+   static address return_entry(TosState state, int length, Bytecodes::Code code) { ShouldNotReachHere(); return nullptr; }
+ 
+-  static address    rethrow_exception_entry()                   { return _rethrow_exception_entry; }
++  static address    rethrow_exception_entry()                   { return lx_jit_to_rx(_rethrow_exception_entry); }
+ 
+   // Activation size in words for a method that is just being called.
+   // Parameters haven't been pushed so count them too.
+@@ -224,8 +224,8 @@ class AbstractInterpreter: AllStatic {
+   static void       ignore_safepoints()                         { ShouldNotReachHere(); } // ignores safepoints
+ 
+   // Support for native calls
+-  static address    slow_signature_handler()                    { return _slow_signature_handler; }
+-  static address    result_handler(BasicType type)              { return _native_abi_to_tosca[BasicType_as_index(type)]; }
++  static address    slow_signature_handler()                    { return lx_jit_to_rx(_slow_signature_handler); }
++  static address    result_handler(BasicType type)              { return lx_jit_to_rx(_native_abi_to_tosca[BasicType_as_index(type)]); }
+   static int        BasicType_as_index(BasicType type);         // computes index into result_handler_by_index table
+   // Debugging/printing
+   static void       print();                                    // prints the interpreter code
+diff --git a/src/hotspot/share/interpreter/templateInterpreter.cpp b/src/hotspot/share/interpreter/templateInterpreter.cpp
+index 0dd82addb..30f6418b9 100644
+--- a/src/hotspot/share/interpreter/templateInterpreter.cpp
++++ b/src/hotspot/share/interpreter/templateInterpreter.cpp
+@@ -67,6 +67,40 @@ void TemplateInterpreter::initialize_code() {
+     // Free the unused memory not occupied by the interpreter and the stubs
+     _code->deallocate_unused_tail();
+   }
++  for (int i = 0; i < number_of_method_entries; i++) _entry_table[i] = lx_jit_to_rx(_entry_table[i]);
++  for (int i = 0; i < number_of_result_handlers; i++) _native_abi_to_tosca[i] = lx_jit_to_rx(_native_abi_to_tosca[i]);
++  _slow_signature_handler = lx_jit_to_rx(_slow_signature_handler);
++  _rethrow_exception_entry = lx_jit_to_rx(_rethrow_exception_entry);
++  _throw_ArrayIndexOutOfBoundsException_entry = lx_jit_to_rx(_throw_ArrayIndexOutOfBoundsException_entry);
++  _throw_ArrayStoreException_entry = lx_jit_to_rx(_throw_ArrayStoreException_entry);
++  _throw_ArithmeticException_entry = lx_jit_to_rx(_throw_ArithmeticException_entry);
++  _throw_ClassCastException_entry = lx_jit_to_rx(_throw_ClassCastException_entry);
++  _throw_NullPointerException_entry = lx_jit_to_rx(_throw_NullPointerException_entry);
++  _throw_exception_entry = lx_jit_to_rx(_throw_exception_entry);
++  _throw_StackOverflowError_entry = lx_jit_to_rx(_throw_StackOverflowError_entry);
++  _cont_resume_interpreter_adapter = lx_jit_to_rx(_cont_resume_interpreter_adapter);
++  _remove_activation_entry = lx_jit_to_rx(_remove_activation_entry);
++  _remove_activation_preserving_args_entry = lx_jit_to_rx(_remove_activation_preserving_args_entry);
++  _deopt_reexecute_return_entry = lx_jit_to_rx(_deopt_reexecute_return_entry);
++  for (int i = 0; i < number_of_return_addrs; i++) {
++    _invoke_return_entry[i] = lx_jit_to_rx(_invoke_return_entry[i]);
++    _invokeinterface_return_entry[i] = lx_jit_to_rx(_invokeinterface_return_entry[i]);
++    _invokedynamic_return_entry[i] = lx_jit_to_rx(_invokedynamic_return_entry[i]);
++  }
++  for (int i = 0; i < number_of_return_entries; i++) {
++    for (int s = 0; s < number_of_states; s++) _return_entry[i].set_entry((TosState)s, lx_jit_to_rx(_return_entry[i].entry((TosState)s)));
++  }
++  for (int i = 0; i < number_of_deopt_entries; i++) {
++    for (int s = 0; s < number_of_states; s++) _deopt_entry[i].set_entry((TosState)s, lx_jit_to_rx(_deopt_entry[i].entry((TosState)s)));
++  }
++  for (int s = 0; s < number_of_states; s++) {
++    _earlyret_entry.set_entry((TosState)s, lx_jit_to_rx(_earlyret_entry.entry((TosState)s)));
++    _safept_entry.set_entry((TosState)s, lx_jit_to_rx(_safept_entry.entry((TosState)s)));
++#ifndef PRODUCT
++    _trace_code.set_entry((TosState)s, lx_jit_to_rx(_trace_code.entry((TosState)s)));
++#endif
++  }
++  for (int i = 0; i < DispatchTable::length; i++) _wentry_point[i] = lx_jit_to_rx(_wentry_point[i]);
+ 
+   if (PrintInterpreter) {
+     ResourceMark rm;
+@@ -178,16 +212,16 @@ EntryPoint DispatchTable::entry(int i) const {
+ void DispatchTable::set_entry(int i, EntryPoint& entry) {
+   assert(0 <= i && i < length, "index out of bounds");
+   assert(number_of_states == 10, "check the code below");
+-  _table[btos][i] = entry.entry(btos);
+-  _table[ztos][i] = entry.entry(ztos);
+-  _table[ctos][i] = entry.entry(ctos);
+-  _table[stos][i] = entry.entry(stos);
+-  _table[atos][i] = entry.entry(atos);
+-  _table[itos][i] = entry.entry(itos);
+-  _table[ltos][i] = entry.entry(ltos);
+-  _table[ftos][i] = entry.entry(ftos);
+-  _table[dtos][i] = entry.entry(dtos);
+-  _table[vtos][i] = entry.entry(vtos);
++  _table[btos][i] = lx_jit_to_rx(entry.entry(btos));
++  _table[ztos][i] = lx_jit_to_rx(entry.entry(ztos));
++  _table[ctos][i] = lx_jit_to_rx(entry.entry(ctos));
++  _table[stos][i] = lx_jit_to_rx(entry.entry(stos));
++  _table[atos][i] = lx_jit_to_rx(entry.entry(atos));
++  _table[itos][i] = lx_jit_to_rx(entry.entry(itos));
++  _table[ltos][i] = lx_jit_to_rx(entry.entry(ltos));
++  _table[ftos][i] = lx_jit_to_rx(entry.entry(ftos));
++  _table[dtos][i] = lx_jit_to_rx(entry.entry(dtos));
++  _table[vtos][i] = lx_jit_to_rx(entry.entry(vtos));
+ }
+ 
+ 
+@@ -385,5 +419,5 @@ bool TemplateInterpreter::bytecode_should_reexecute(Bytecodes::Code code) {
+ }
+ 
+ InterpreterCodelet* TemplateInterpreter::codelet_containing(address pc) {
+-  return (InterpreterCodelet*)_code->stub_containing(pc);
++  return (InterpreterCodelet*)_code->stub_containing(lx_jit_to_rw(pc));
+ }
+diff --git a/src/hotspot/share/interpreter/templateInterpreter.hpp b/src/hotspot/share/interpreter/templateInterpreter.hpp
+index 8f118bb6e..94f0bd634 100644
+--- a/src/hotspot/share/interpreter/templateInterpreter.hpp
++++ b/src/hotspot/share/interpreter/templateInterpreter.hpp
+@@ -139,7 +139,7 @@ class TemplateInterpreter: public AbstractInterpreter {
+   static void       initialize_stub();
+   static void       initialize_code();
+   // this only returns whether a pc is within generated code for the interpreter.
+-  static bool       contains(address pc)                        { return _code != nullptr && _code->contains(pc); }
++  static bool       contains(address pc)                        { return _code != nullptr && _code->contains(lx_jit_to_rw(pc)); }
+   // Debugging/printing
+   static InterpreterCodelet* codelet_containing(address pc);
+ 
+diff --git a/src/hotspot/share/oops/method.cpp b/src/hotspot/share/oops/method.cpp
+index bb7a0576e..1c71ddd4d 100644
+--- a/src/hotspot/share/oops/method.cpp
++++ b/src/hotspot/share/oops/method.cpp
+@@ -1052,7 +1052,7 @@ void Method::clear_native_function() {
+ 
+ void Method::set_signature_handler(address handler) {
+   address* signature_handler =  signature_handler_addr();
+-  *signature_handler = handler;
++  *signature_handler = lx_jit_to_rx(handler);
+ }
+ 
+ 
+@@ -1364,7 +1364,7 @@ void Method::set_code(const methodHandle& mh, nmethod *code) {
+   }
+ 
+   OrderAccess::storestore();
+-  mh->_from_compiled_entry = code->verified_entry_point();
++  mh->_from_compiled_entry = lx_jit_to_rx(code->verified_entry_point());
+   OrderAccess::storestore();
+ 
+   if (mh->is_continuation_native_intrinsic()) {
+@@ -1372,7 +1372,7 @@ void Method::set_code(const methodHandle& mh, nmethod *code) {
+ 
+     if (mh->is_continuation_enter_intrinsic()) {
+       // This is the entry used when we're in interpreter-only mode; see InterpreterMacroAssembler::jump_from_interpreted
+-      mh->_i2i_entry = ContinuationEntry::interpreted_entry();
++      mh->_i2i_entry = lx_jit_to_rx(ContinuationEntry::interpreted_entry());
+     } else if (mh->is_continuation_yield_intrinsic()) {
+       mh->_i2i_entry = mh->get_i2c_entry();
+     } else {
+diff --git a/src/hotspot/share/oops/method.hpp b/src/hotspot/share/oops/method.hpp
+index ce6b859f7..73cb21bee 100644
+--- a/src/hotspot/share/oops/method.hpp
++++ b/src/hotspot/share/oops/method.hpp
+@@ -383,7 +383,7 @@ class Method : public Metadata {
+     _adapter = adapter;
+   }
+   void set_from_compiled_entry(address entry) {
+-    _from_compiled_entry =  entry;
++    _from_compiled_entry = lx_jit_to_rx(entry);
+   }
+ 
+   address get_i2c_entry();
+@@ -427,6 +427,7 @@ class Method : public Metadata {
+   address interpreter_entry() const              { return _i2i_entry; }
+   // Only used when first initialize so we can set _i2i_entry and _from_interpreted_entry
+   void set_interpreter_entry(address entry) {
++    entry = lx_jit_to_rx(entry);
+     if (_i2i_entry != entry) {
+       _i2i_entry = entry;
+     }
+diff --git a/src/hotspot/share/opto/runtime.cpp b/src/hotspot/share/opto/runtime.cpp
+index bd84b9dbf..e754b82b8 100644
+--- a/src/hotspot/share/opto/runtime.cpp
++++ b/src/hotspot/share/opto/runtime.cpp
+@@ -1976,7 +1976,7 @@ address OptoRuntime::handle_exception_C(JavaThread* current) {
+       handler_address = SharedRuntime::deopt_blob()->unpack_with_exception();
+     }
+   }
+-  return handler_address;
++  return lx_jit_to_rx(handler_address);
+ }
+ 
+ //------------------------------rethrow----------------------------------------
+@@ -2018,7 +2018,7 @@ address OptoRuntime::rethrow_C(oopDesc* exception, JavaThread* thread, address r
+ 
+   thread->set_vm_result_oop(exception);
+   // Frame not compiled (handles deoptimization blob)
+-  return SharedRuntime::raw_exception_handler_for_return_address(thread, ret_pc);
++  return lx_jit_to_rx(SharedRuntime::raw_exception_handler_for_return_address(thread, ret_pc));
+ }
+ 
+ static const TypeFunc* make_rethrow_Type() {
+diff --git a/src/hotspot/share/opto/runtime.hpp b/src/hotspot/share/opto/runtime.hpp
+index 761527a69..d7208ab22 100644
+--- a/src/hotspot/share/opto/runtime.hpp
++++ b/src/hotspot/share/opto/runtime.hpp
+@@ -289,25 +289,25 @@ class OptoRuntime : public AllStatic {
+   }
+ 
+   // access to runtime stubs entry points for java code
+-  static address new_instance_Java()                     { return _new_instance_Java; }
+-  static address new_array_Java()                        { return _new_array_Java; }
+-  static address new_array_nozero_Java()                 { return _new_array_nozero_Java; }
+-  static address multianewarray2_Java()                  { return _multianewarray2_Java; }
+-  static address multianewarray3_Java()                  { return _multianewarray3_Java; }
+-  static address multianewarray4_Java()                  { return _multianewarray4_Java; }
+-  static address multianewarray5_Java()                  { return _multianewarray5_Java; }
+-  static address multianewarrayN_Java()                  { return _multianewarrayN_Java; }
+-  static address complete_monitor_locking_Java()         { return _complete_monitor_locking_Java; }
+-  static address monitor_notify_Java()                   { return _monitor_notify_Java; }
+-  static address monitor_notifyAll_Java()                { return _monitor_notifyAll_Java; }
+-
+-  static address slow_arraycopy_Java()                   { return _slow_arraycopy_Java; }
+-  static address register_finalizer_Java()               { return _register_finalizer_Java; }
++  static address new_instance_Java()                     { return lx_jit_to_rx(_new_instance_Java); }
++  static address new_array_Java()                        { return lx_jit_to_rx(_new_array_Java); }
++  static address new_array_nozero_Java()                 { return lx_jit_to_rx(_new_array_nozero_Java); }
++  static address multianewarray2_Java()                  { return lx_jit_to_rx(_multianewarray2_Java); }
++  static address multianewarray3_Java()                  { return lx_jit_to_rx(_multianewarray3_Java); }
++  static address multianewarray4_Java()                  { return lx_jit_to_rx(_multianewarray4_Java); }
++  static address multianewarray5_Java()                  { return lx_jit_to_rx(_multianewarray5_Java); }
++  static address multianewarrayN_Java()                  { return lx_jit_to_rx(_multianewarrayN_Java); }
++  static address complete_monitor_locking_Java()         { return lx_jit_to_rx(_complete_monitor_locking_Java); }
++  static address monitor_notify_Java()                   { return lx_jit_to_rx(_monitor_notify_Java); }
++  static address monitor_notifyAll_Java()                { return lx_jit_to_rx(_monitor_notifyAll_Java); }
++
++  static address slow_arraycopy_Java()                   { return lx_jit_to_rx(_slow_arraycopy_Java); }
++  static address register_finalizer_Java()               { return lx_jit_to_rx(_register_finalizer_Java); }
+ #if INCLUDE_JVMTI
+-  static address notify_jvmti_vthread_start()            { return _notify_jvmti_vthread_start; }
+-  static address notify_jvmti_vthread_end()              { return _notify_jvmti_vthread_end; }
+-  static address notify_jvmti_vthread_mount()            { return _notify_jvmti_vthread_mount; }
+-  static address notify_jvmti_vthread_unmount()          { return _notify_jvmti_vthread_unmount; }
++  static address notify_jvmti_vthread_start()            { return lx_jit_to_rx(_notify_jvmti_vthread_start); }
++  static address notify_jvmti_vthread_end()              { return lx_jit_to_rx(_notify_jvmti_vthread_end); }
++  static address notify_jvmti_vthread_mount()            { return lx_jit_to_rx(_notify_jvmti_vthread_mount); }
++  static address notify_jvmti_vthread_unmount()          { return lx_jit_to_rx(_notify_jvmti_vthread_unmount); }
+ #endif
+ 
+   static UncommonTrapBlob* uncommon_trap_blob()                  { return _uncommon_trap_blob; }
+@@ -318,7 +318,7 @@ class OptoRuntime : public AllStatic {
+   static void throw_stack_overflow_error_C(JavaThread* thread);
+ 
+   // Exception handling
+-  static address rethrow_stub()             { return _rethrow_Java; }
++  static address rethrow_stub()             { return lx_jit_to_rx(_rethrow_Java); }
+ 
+ 
+   // Type functions
+diff --git a/src/hotspot/share/prims/nativeEntryPoint.cpp b/src/hotspot/share/prims/nativeEntryPoint.cpp
+index 172538052..de5ddeb0d 100644
+--- a/src/hotspot/share/prims/nativeEntryPoint.cpp
++++ b/src/hotspot/share/prims/nativeEntryPoint.cpp
+@@ -84,12 +84,12 @@ JNI_ENTRY(jlong, NEP_makeDowncallStub(JNIEnv* env, jclass _unused, jobject metho
+   if (stub == nullptr) {
+     return 0;
+   }
+-  return (jlong) stub->code_begin();
++  return (jlong) lx_jit_to_rx(stub->code_begin());
+ JNI_END
+ 
+ JNI_ENTRY(jboolean, NEP_freeDowncallStub(JNIEnv* env, jclass _unused, jlong invoker))
+   // safe to call without code cache lock, because stub is always alive
+-  CodeBlob* cb = CodeCache::find_blob((char*) invoker);
++  CodeBlob* cb = CodeCache::find_blob(lx_jit_to_rw((char*) invoker));
+   if (cb == nullptr) {
+     return false;
+   }
+diff --git a/src/hotspot/share/runtime/frame.cpp b/src/hotspot/share/runtime/frame.cpp
+index ba9aa3eb2..37832ae7e 100644
+--- a/src/hotspot/share/runtime/frame.cpp
++++ b/src/hotspot/share/runtime/frame.cpp
+@@ -207,11 +207,11 @@ address frame::raw_pc() const {
+     nmethod* nm = cb()->as_nmethod_or_null();
+     assert(nm != nullptr, "only nmethod is expected here");
+     if (nm->is_method_handle_return(pc()))
+-      return nm->deopt_mh_handler_begin() - pc_return_offset;
++      return lx_jit_to_rx(nm->deopt_mh_handler_begin()) - pc_return_offset;
+     else
+-      return nm->deopt_handler_begin() - pc_return_offset;
++      return lx_jit_to_rx(nm->deopt_handler_begin()) - pc_return_offset;
+   } else {
+-    return (pc() - pc_return_offset);
++    return (lx_jit_to_rx(pc()) - pc_return_offset);
+   }
+ }
+ 
+diff --git a/src/hotspot/share/runtime/sharedRuntime.cpp b/src/hotspot/share/runtime/sharedRuntime.cpp
+index b9610064c..8dcd0d995 100644
+--- a/src/hotspot/share/runtime/sharedRuntime.cpp
++++ b/src/hotspot/share/runtime/sharedRuntime.cpp
+@@ -562,7 +562,7 @@ address SharedRuntime::raw_exception_handler_for_return_address(JavaThread* curr
+       // The deferred StackWatermarkSet::after_unwind check will be performed in
+       // * OptoRuntime::handle_exception_C_helper for C2 code
+       // * exception_handler_for_pc_helper via Runtime1::handle_exception_from_callee_id for C1 code
+-      return nm->exception_begin();
++      return lx_jit_to_rx(nm->exception_begin());
+     }
+   }
+ 
+@@ -742,11 +742,11 @@ address SharedRuntime::compute_compiled_exc_handler(nmethod* nm, address ret_pc,
+ #if INCLUDE_JVMCI
+   if (nm->is_compiled_by_jvmci()) {
+     // lookup exception handler for this pc
+-    int catch_pco = pointer_delta_as_int(ret_pc, nm->code_begin());
++    int catch_pco = pointer_delta_as_int(lx_jit_to_rw(ret_pc), nm->code_begin());
+     ExceptionHandlerTable table(nm);
+     HandlerTableEntry *t = table.entry_for(catch_pco, -1, 0);
+     if (t != nullptr) {
+-      return nm->code_begin() + t->pco();
++      return lx_jit_to_rx(nm->code_begin() + t->pco());
+     } else {
+       return Deoptimization::deoptimize_for_missing_exception_handler(nm);
+     }
+@@ -800,7 +800,7 @@ address SharedRuntime::compute_compiled_exc_handler(nmethod* nm, address ret_pc,
+   }
+ 
+   // found handling method => lookup exception handler
+-  int catch_pco = pointer_delta_as_int(ret_pc, nm->code_begin());
++  int catch_pco = pointer_delta_as_int(lx_jit_to_rw(ret_pc), nm->code_begin());
+ 
+   ExceptionHandlerTable table(nm);
+   HandlerTableEntry *t = table.entry_for(catch_pco, handler_bci, scope_depth);
+@@ -817,7 +817,7 @@ address SharedRuntime::compute_compiled_exc_handler(nmethod* nm, address ret_pc,
+ #ifdef COMPILER1
+   if (t == nullptr && nm->is_compiled_by_c1()) {
+     assert(nm->unwind_handler_begin() != nullptr, "");
+-    return nm->unwind_handler_begin();
++    return lx_jit_to_rx(nm->unwind_handler_begin());
+   }
+ #endif
+ 
+@@ -838,7 +838,7 @@ address SharedRuntime::compute_compiled_exc_handler(nmethod* nm, address ret_pc,
+   if (handler_bci != -1) { // did we find a handler in this method?
+     sd->method()->set_exception_handler_entered(handler_bci); // profile
+   }
+-  return nm->code_begin() + t->pco();
++  return lx_jit_to_rx(nm->code_begin() + t->pco());
+ }
+ 
+ JRT_ENTRY(void, SharedRuntime::throw_AbstractMethodError(JavaThread* current))
+@@ -3040,6 +3040,7 @@ address AdapterHandlerEntry::base_address() {
+ }
+ 
+ void AdapterHandlerEntry::relocate(address new_base) {
++  new_base = lx_jit_to_rx(new_base);
+   address old_base = base_address();
+   assert(old_base != nullptr, "");
+   ptrdiff_t delta = new_base - old_base;
+diff --git a/src/hotspot/share/runtime/sharedRuntime.hpp b/src/hotspot/share/runtime/sharedRuntime.hpp
+index eb2ffb82e..f1380583e 100644
+--- a/src/hotspot/share/runtime/sharedRuntime.hpp
++++ b/src/hotspot/share/runtime/sharedRuntime.hpp
+@@ -727,10 +727,10 @@ class AdapterHandlerEntry : public MetaspaceObj {
+   }
+ 
+   void set_entry_points(address i2c_entry, address c2i_entry, address c2i_unverified_entry, address c2i_no_clinit_check_entry, bool linked = true) {
+-    _i2c_entry = i2c_entry;
+-    _c2i_entry = c2i_entry;
+-    _c2i_unverified_entry = c2i_unverified_entry;
+-    _c2i_no_clinit_check_entry = c2i_no_clinit_check_entry;
++    _i2c_entry = lx_jit_to_rx(i2c_entry);
++    _c2i_entry = lx_jit_to_rx(c2i_entry);
++    _c2i_unverified_entry = lx_jit_to_rx(c2i_unverified_entry);
++    _c2i_no_clinit_check_entry = lx_jit_to_rx(c2i_no_clinit_check_entry);
+     _linked = linked;
+   }
+ 
+diff --git a/src/hotspot/share/runtime/stubRoutines.hpp b/src/hotspot/share/runtime/stubRoutines.hpp
+index 7548a97ce..4a12623bd 100644
+--- a/src/hotspot/share/runtime/stubRoutines.hpp
++++ b/src/hotspot/share/runtime/stubRoutines.hpp
+@@ -124,7 +124,7 @@ class UnsafeMemoryAccess : public CHeapObj<mtCode> {
+   address error_exit_pc() const { return _error_exit_pc; }
+ 
+   static void    set_common_exit_stub_pc(address pc) { _common_exit_stub_pc = pc; }
+-  static address common_exit_stub_pc()               { return _common_exit_stub_pc; }
++  static address common_exit_stub_pc()               { return lx_jit_to_rx(_common_exit_stub_pc); }
+ 
+   static UnsafeMemoryAccess* add_to_table(address start_pc, address end_pc, address error_exit_pc) {
+     guarantee(_table_length < _table_max_length, "Incorrect UnsafeMemoryAccess::_table_max_length");
+@@ -251,7 +251,7 @@ class StubRoutines: AllStatic {
+ // declare getters and setters for entry addresses
+ 
+ #define DEFINE_ENTRY_GETTER(blob_name, stub_name, field_name, getter_name) \
+-  static address getter_name() { return STUB_FIELD_NAME(field_name); } \
++  static address getter_name() { return lx_jit_to_rx(STUB_FIELD_NAME(field_name)); } \
+ 
+ #define DEFINE_ENTRY_GETTER_INIT(blob_name, stub_name, field_name, getter_name, init_function) \
+   DEFINE_ENTRY_GETTER(blob_name, stub_name, field_name, getter_name)
+@@ -259,7 +259,7 @@ class StubRoutines: AllStatic {
+ #define DEFINE_ENTRY_GETTER_ARRAY(blob_name, stub_name, field_name, getter_name, count) \
+   static address getter_name(int idx) {                                 \
+     assert(idx < count, "out of bounds");                               \
+-    return STUB_FIELD_NAME(field_name)[idx];                            \
++    return lx_jit_to_rx(STUB_FIELD_NAME(field_name)[idx]);              \
+   }                                                                     \
+ 
+ public:
+@@ -339,52 +339,52 @@ class StubRoutines: AllStatic {
+   // a subroutine for debugging the GC
+   static address verify_oop_subroutine_entry_address()     { return (address)&_verify_oop_subroutine_entry; }
+ 
+-  static CallStub call_stub()                              { return CAST_TO_FN_PTR(CallStub, _call_stub_entry); }
++  static CallStub call_stub()                              { return CAST_TO_FN_PTR(CallStub, lx_jit_to_rx(_call_stub_entry)); }
+ 
+   static address select_arraycopy_function(BasicType t, bool aligned, bool disjoint, const char* &name, bool dest_uninitialized);
+ 
+   static address oop_arraycopy(bool dest_uninitialized = false) {
+-    return dest_uninitialized ? _oop_arraycopy_uninit : _oop_arraycopy;
++    return lx_jit_to_rx(dest_uninitialized ? _oop_arraycopy_uninit : _oop_arraycopy);
+   }
+ 
+   static address oop_disjoint_arraycopy(bool dest_uninitialized = false) {
+-    return dest_uninitialized ?  _oop_disjoint_arraycopy_uninit : _oop_disjoint_arraycopy;
++    return lx_jit_to_rx(dest_uninitialized ?  _oop_disjoint_arraycopy_uninit : _oop_disjoint_arraycopy);
+   }
+ 
+   static address arrayof_oop_arraycopy(bool dest_uninitialized = false) {
+-    return dest_uninitialized ? _arrayof_oop_arraycopy_uninit : _arrayof_oop_arraycopy;
++    return lx_jit_to_rx(dest_uninitialized ? _arrayof_oop_arraycopy_uninit : _arrayof_oop_arraycopy);
+   }
+ 
+   static address arrayof_oop_disjoint_arraycopy(bool dest_uninitialized = false) {
+-    return dest_uninitialized ? _arrayof_oop_disjoint_arraycopy_uninit : _arrayof_oop_disjoint_arraycopy;
++    return lx_jit_to_rx(dest_uninitialized ? _arrayof_oop_disjoint_arraycopy_uninit : _arrayof_oop_disjoint_arraycopy);
+   }
+ 
+   typedef void (*DataCacheWritebackStub)(void *);
+-  static DataCacheWritebackStub DataCacheWriteback_stub()         { return CAST_TO_FN_PTR(DataCacheWritebackStub,  _data_cache_writeback); }
++  static DataCacheWritebackStub DataCacheWriteback_stub()         { return CAST_TO_FN_PTR(DataCacheWritebackStub,  lx_jit_to_rx(_data_cache_writeback)); }
+   typedef void (*DataCacheWritebackSyncStub)(bool);
+-  static DataCacheWritebackSyncStub DataCacheWritebackSync_stub() { return CAST_TO_FN_PTR(DataCacheWritebackSyncStub,  _data_cache_writeback_sync); }
++  static DataCacheWritebackSyncStub DataCacheWritebackSync_stub() { return CAST_TO_FN_PTR(DataCacheWritebackSyncStub,  lx_jit_to_rx(_data_cache_writeback_sync)); }
+ 
+   static address checkcast_arraycopy(bool dest_uninitialized = false) {
+-    return dest_uninitialized ? _checkcast_arraycopy_uninit : _checkcast_arraycopy;
++    return lx_jit_to_rx(dest_uninitialized ? _checkcast_arraycopy_uninit : _checkcast_arraycopy);
+   }
+ 
+   typedef void (*UnsafeArrayCopyStub)(const void* src, void* dst, size_t count);
+-  static UnsafeArrayCopyStub UnsafeArrayCopy_stub()         { return CAST_TO_FN_PTR(UnsafeArrayCopyStub,  _unsafe_arraycopy); }
++  static UnsafeArrayCopyStub UnsafeArrayCopy_stub()         { return CAST_TO_FN_PTR(UnsafeArrayCopyStub,  lx_jit_to_rx(_unsafe_arraycopy)); }
+ 
+   typedef void (*UnsafeSetMemoryStub)(void* dst, size_t count, char byte);
+-  static UnsafeSetMemoryStub UnsafeSetMemory_stub()         { return CAST_TO_FN_PTR(UnsafeSetMemoryStub,  _unsafe_setmemory); }
++  static UnsafeSetMemoryStub UnsafeSetMemory_stub()         { return CAST_TO_FN_PTR(UnsafeSetMemoryStub,  lx_jit_to_rx(_unsafe_setmemory)); }
+ 
+   static jshort f2hf(jfloat x) {
+     assert(_f2hf != nullptr, "stub is not implemented on this platform");
+     MACOS_AARCH64_ONLY(ThreadWXEnable wx(WXExec, Thread::current());) // About to call into code cache
+     typedef jshort (*f2hf_stub_t)(jfloat x);
+-    return ((f2hf_stub_t)_f2hf)(x);
++    return ((f2hf_stub_t)lx_jit_to_rx(_f2hf))(x);
+   }
+   static jfloat hf2f(jshort x) {
+     assert(_hf2f != nullptr, "stub is not implemented on this platform");
+     MACOS_AARCH64_ONLY(ThreadWXEnable wx(WXExec, Thread::current());) // About to call into code cache
+     typedef jfloat (*hf2f_stub_t)(jshort x);
+-    return ((hf2f_stub_t)_hf2f)(x);
++    return ((hf2f_stub_t)lx_jit_to_rx(_hf2f))(x);
+   }
+ 
+   static address select_fill_function(BasicType t, bool aligned, const char* &name);
+diff --git a/src/hotspot/share/utilities/globalDefinitions.hpp b/src/hotspot/share/utilities/globalDefinitions.hpp
+index bc6944175..a63939495 100644
+--- a/src/hotspot/share/utilities/globalDefinitions.hpp
++++ b/src/hotspot/share/utilities/globalDefinitions.hpp
+@@ -1346,4 +1346,13 @@ std::add_rvalue_reference_t<T> declval() noexcept;
+ // handled.
+ bool IEEE_subnormal_handling_OK();
+ 
++#if defined(LINUX) && defined(AARCH64) && defined(MUSL_LIBC)
++#include "lx_jit_aarch64.hpp"
++#else
++template <typename T> inline T lx_jit_to_rx(T p) { return p; }
++template <typename T> inline T lx_jit_to_rw(T p) { return p; }
++inline bool lx_jit_is_rw(const void*) { return false; }
++inline bool lx_jit_is_rx(const void*) { return false; }
++#endif
++
+ #endif // SHARE_UTILITIES_GLOBALDEFINITIONS_HPP

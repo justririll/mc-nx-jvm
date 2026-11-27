@@ -1,0 +1,14 @@
+/j-server.o
+/j-zero.o
+/modules
+/test.jar
+/switch-release/
+horizon/app/build/
+*.o
+*.d
+*.a
+*.elf
+*.nro
+*.map
+*.lst
+*.nacp
