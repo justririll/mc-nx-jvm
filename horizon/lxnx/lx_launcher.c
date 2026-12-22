@@ -8,22 +8,43 @@
 #include <strings.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <math.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <curl/curl.h>
 #include <jansson.h>
+#include <mbedtls/md5.h>
 #include "lx.h"
 #include "font_bin.h"
+#include "legacy152_bin.h"
 
 extern int lx_padkbm_enabled;
 extern int lx_gyro_enabled;
 extern float lx_gyro_sens;
+extern int lx_glthread_enabled;
+extern int lx_gyro_invert_y;
+extern int lx_padkbm_mode;
+extern int lx_padpos_enabled;
+extern int lx_audio_enabled;
 
 #define MANIFEST_URL "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 #define MANIFEST_CACHE LX_ROOT "/versions/version_manifest_v2.json"
 #define CONFIG_PATH LX_ROOT "/launcher.json"
+#define OPTIONS_PATH LX_ROOT "/options.txt"
+#define OPTIONS_STAGE OPTIONS_PATH ".nx-profile.tmp"
+#define OPTIONS_BACKUP OPTIONS_PATH ".nx-profile.bak"
+#define LEGACY_DIRECTORY "/legacy/1.5.2"
+#define LEGACY_BRIDGE LEGACY_DIRECTORY "/mc-nx-152.jar"
+#define LEGACY_UTIL "/libraries/org/lwjgl/lwjgl/lwjgl_util/2.9.0/lwjgl_util-2.9.0.jar"
+
+static const int game_heights[] = {0, 720, 540, 360};
+static const int ram_steps[] = { 768, 896, 1024, 1280, 1408, 1536 };
+static const float sens_steps[] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f };
+static const char *const filter_names[] = { "Releases", "Snapshots", "All Versions", "Installed Only", "Classic 1.5.2" };
+enum { FILTER_COUNT = sizeof filter_names / sizeof filter_names[0] };
 
 typedef struct {
     char id[64];
@@ -38,7 +59,17 @@ typedef struct {
     int ram_mb;
     int gyro_enabled;
     float gyro_sens;
-    int filter; // 0=Releases, 1=Snapshots, 2=All, 3=Installed
+    int filter;
+    int video_mode;
+    int mesa_glthread;
+    int gyro_invert_y;
+    int padkbm_mode;
+    int padpos;
+    int perf_log;
+    int audio_enabled;
+    int gc_mode;
+    int vsync_mode;
+    int dxt_mode;
 } LauncherCfg;
 
 static McVer *all_vers = NULL;
@@ -53,8 +84,8 @@ static TTF_Font *f_big, *f_med, *f_sm;
 static PadState pad;
 
 static void mkdirs_parent(const char *path) {
-    char tmp[512];
-    snprintf(tmp, sizeof tmp, "%s", path);
+    char tmp[2048];
+    snprintf(tmp, sizeof tmp, "%.2000s", path);
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = 0;
@@ -80,37 +111,228 @@ static void save_cfg(void) {
     json_object_set_new(j, "gyro_enabled", json_integer(cfg.gyro_enabled));
     json_object_set_new(j, "gyro_sens", json_real((double)cfg.gyro_sens));
     json_object_set_new(j, "filter", json_integer(cfg.filter));
+    json_object_set_new(j, "game_height", json_integer(game_heights[cfg.video_mode]));
+    json_object_set_new(j, "mesa_glthread", json_integer(cfg.mesa_glthread));
+    json_object_set_new(j, "gyro_invert_y", json_integer(cfg.gyro_invert_y));
+    json_object_set_new(j, "padkbm_mode", json_integer(cfg.padkbm_mode));
+    json_object_set_new(j, "padpos", json_integer(cfg.padpos));
+    json_object_set_new(j, "perf_log", json_integer(cfg.perf_log));
+    json_object_set_new(j, "audio_enabled", json_integer(cfg.audio_enabled));
+    json_object_set_new(j, "gc_mode", json_integer(cfg.gc_mode));
+    json_object_set_new(j, "vsync_mode", json_integer(cfg.vsync_mode));
+    json_object_set_new(j, "dxt_mode", json_integer(cfg.dxt_mode));
     json_dump_file(j, CONFIG_PATH, JSON_INDENT(2));
     json_decref(j);
 }
 
-static void load_cfg(void) {
+void lx_load_launcher_config(void) {
     snprintf(cfg.username, sizeof cfg.username, "SwitchPlayer");
     snprintf(cfg.selected_ver, sizeof cfg.selected_ver, "26.1.2");
     cfg.ram_mb = 896;
     cfg.gyro_enabled = 1;
     cfg.gyro_sens = 2.0f;
     cfg.filter = 0;
+    cfg.video_mode = 1;   // 720p default; 0 selects Auto
+    cfg.mesa_glthread = 0;
+    cfg.gyro_invert_y = 0;
+    cfg.padkbm_mode = 0;
+    cfg.padpos = 0;
+    cfg.perf_log = 0;
+    cfg.audio_enabled = 1;
+    cfg.gc_mode = 0;
+    cfg.vsync_mode = 0;
+    cfg.dxt_mode = 0;
     json_error_t err;
     json_t *j = json_load_file(CONFIG_PATH, 0, &err);
-    if (!j) return;
-    const char *u = json_string_value(json_object_get(j, "username"));
-    const char *v = json_string_value(json_object_get(j, "selected_ver"));
-    if (u && *u) snprintf(cfg.username, sizeof cfg.username, "%s", u);
-    if (v && *v) snprintf(cfg.selected_ver, sizeof cfg.selected_ver, "%s", v);
-    json_t *jr = json_object_get(j, "ram_mb");
-    if (json_is_integer(jr)) cfg.ram_mb = (int)json_integer_value(jr);
-    if (cfg.ram_mb > 1536) cfg.ram_mb = 896;
-    json_t *jg = json_object_get(j, "gyro_enabled");
-    if (json_is_integer(jg)) cfg.gyro_enabled = (int)json_integer_value(jg);
-    json_t *js = json_object_get(j, "gyro_sens");
-    if (json_is_number(js)) cfg.gyro_sens = (float)json_number_value(js);
-    json_t *jf = json_object_get(j, "filter");
-    if (json_is_integer(jf)) cfg.filter = (int)json_integer_value(jf);
-    json_decref(j);
+    if (j) {
+        const char *u = json_string_value(json_object_get(j, "username"));
+        const char *v = json_string_value(json_object_get(j, "selected_ver"));
+        if (u && *u) snprintf(cfg.username, sizeof cfg.username, "%s", u);
+        if (v && *v) snprintf(cfg.selected_ver, sizeof cfg.selected_ver, "%s", v);
+        json_t *jr = json_object_get(j, "ram_mb");
+        if (json_is_integer(jr)) cfg.ram_mb = (int)json_integer_value(jr);
+        if (cfg.ram_mb > 1536) cfg.ram_mb = 896;
+        json_t *jg = json_object_get(j, "gyro_enabled");
+        if (json_is_integer(jg)) cfg.gyro_enabled = (int)json_integer_value(jg);
+        json_t *js = json_object_get(j, "gyro_sens");
+        if (json_is_number(js)) cfg.gyro_sens = (float)json_number_value(js);
+        json_t *jf = json_object_get(j, "filter");
+        if (json_is_integer(jf)) {
+            json_int_t filter = json_integer_value(jf);
+            if (filter >= 0 && filter < FILTER_COUNT) cfg.filter = (int)filter;
+        }
+        json_t *jh = json_object_get(j, "game_height");
+        if (json_is_integer(jh)) {
+            json_int_t height = json_integer_value(jh);
+            for (size_t i = 0; i < sizeof game_heights / sizeof game_heights[0]; i++)
+                if (height == game_heights[i]) cfg.video_mode = i;
+        }
+        json_t *jm = json_object_get(j, "mesa_glthread");
+        if (json_is_integer(jm)) cfg.mesa_glthread = json_integer_value(jm) != 0;
+        json_t *ji = json_object_get(j, "gyro_invert_y");
+        if (json_is_integer(ji)) cfg.gyro_invert_y = json_integer_value(ji) != 0;
+        json_t *jb = json_object_get(j, "padkbm_mode");
+        if (json_is_integer(jb)) {
+            int mode = (int)json_integer_value(jb);
+            if (mode >= 0 && mode <= 2) cfg.padkbm_mode = mode;
+        }
+        json_t *jp = json_object_get(j, "padpos");
+        if (json_is_integer(jp)) cfg.padpos = json_integer_value(jp) != 0;
+        json_t *jl = json_object_get(j, "perf_log");
+        if (json_is_integer(jl)) cfg.perf_log = json_integer_value(jl) != 0;
+        json_t *ja = json_object_get(j, "audio_enabled");
+        if (json_is_integer(ja)) cfg.audio_enabled = json_integer_value(ja) != 0;
+        json_t *jgc = json_object_get(j, "gc_mode");
+        if (json_is_integer(jgc)) {
+            int mode = (int)json_integer_value(jgc);
+            if (mode >= 0 && mode <= 1) cfg.gc_mode = mode;
+        }
+        json_t *jvs = json_object_get(j, "vsync_mode");
+        if (json_is_integer(jvs)) {
+            int mode = (int)json_integer_value(jvs);
+            if (mode >= 0 && mode <= 3) cfg.vsync_mode = mode;
+        }
+        json_t *jdx = json_object_get(j, "dxt_mode");
+        if (json_is_integer(jdx)) {
+            int mode = (int)json_integer_value(jdx);
+            if (mode >= 0 && mode <= 2) cfg.dxt_mode = mode;
+        }
+        json_decref(j);
+    }
+    lx_gyro_enabled = cfg.gyro_enabled;
+    lx_gyro_sens = cfg.gyro_sens;
+    lx_game_height = game_heights[cfg.video_mode];
+    lx_glthread_enabled = cfg.mesa_glthread;
+    lx_gyro_invert_y = cfg.gyro_invert_y;
+    lx_padkbm_mode = cfg.padkbm_mode;
+    lx_padpos_enabled = cfg.padpos;
+    lx_audio_enabled = cfg.audio_enabled;
+    lx_vsync_mode = cfg.vsync_mode;
+    lx_dxt_mode = cfg.dxt_mode;
+    lx_perf_enabled = cfg.perf_log || access(LX_ROOT "/perf", F_OK) == 0;
 }
 
+static int recover_options(void) {
+    struct stat st;
+    if (stat(OPTIONS_BACKUP, &st) != 0) return errno == ENOENT ? 0 : -1;
+    if (stat(OPTIONS_PATH, &st) == 0) return unlink(OPTIONS_BACKUP);
+    if (errno != ENOENT) return -1;
+    return rename(OPTIONS_BACKUP, OPTIONS_PATH);
+}
+
+void lx_recover_options(void) {
+    if (recover_options() != 0) lx_logf("launcher: could not recover %s\n", OPTIONS_PATH);
+}
+
+static int apply_cpu_profile(void) {
+    static const struct { const char *key; int minimum, limit; } settings[] = {
+        {"renderDistance:", 2, 8},
+        {"simulationDistance:", 5, 5},
+    };
+    if (recover_options() != 0) return -1;
+    FILE *src = fopen(OPTIONS_PATH, "rb");
+    if (!src && errno != ENOENT) return -1;
+    int had_options = src != NULL;
+    FILE *dst = fopen(OPTIONS_STAGE, "wb");
+    if (!dst) {
+        if (src) fclose(src);
+        return -1;
+    }
+
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length;
+    unsigned seen = 0;
+    int needs_newline = 0, failed = 0;
+    // devkitA64's newlib exports getline as __getline.
+    while (src && (length = __getline(&line, &capacity, src)) >= 0) {
+        int replacement = -1;
+        for (size_t i = 0; i < sizeof settings / sizeof settings[0]; i++) {
+            size_t key_len = strlen(settings[i].key);
+            if (strncmp(line, settings[i].key, key_len) != 0) continue;
+            const char *value = line + key_len;
+            char *end;
+            long distance = strtol(value, &end, 10);
+            seen |= 1u << i;
+            if (end == value || end[strspn(end, " \t\r\n")] ||
+                distance < settings[i].minimum || distance > settings[i].limit) replacement = i;
+            break;
+        }
+        if (replacement >= 0) {
+            failed = fprintf(dst, "%s%d\n", settings[replacement].key, settings[replacement].limit) < 0;
+            needs_newline = 0;
+        } else {
+            failed = fwrite(line, 1, length, dst) != (size_t)length;
+            needs_newline = line[length - 1] != '\n';
+        }
+        if (failed) break;
+    }
+    if (src) {
+        failed |= !feof(src) || ferror(src);
+        fclose(src);
+    }
+    free(line);
+    for (size_t i = 0; !failed && i < sizeof settings / sizeof settings[0]; i++) {
+        if (seen & (1u << i)) continue;
+        failed = fprintf(dst, "%s%s%d\n", needs_newline ? "\n" : "", settings[i].key, settings[i].limit) < 0;
+        needs_newline = 0;
+    }
+    failed |= fclose(dst) != 0;
+
+    // Horizon's rename requires a free destination. Keep the original until the replacement is installed.
+    if (!failed && (!had_options || rename(OPTIONS_PATH, OPTIONS_BACKUP) == 0)) {
+        if (rename(OPTIONS_STAGE, OPTIONS_PATH) == 0) {
+            if (had_options) unlink(OPTIONS_BACKUP);
+            return 0;
+        }
+        lx_recover_options();
+    }
+    unlink(OPTIONS_STAGE);
+    return -1;
+}
+
+// --- Palette: Midnight Slate + Minecraft Emerald ---
+#define RGB_BG            11, 15, 23
+#define RGB_CHROME        17, 24, 39
+#define RGB_LINE          31, 41, 55
+#define RGB_CARD          20, 28, 43
+#define RGB_BORDER        36, 48, 71
+#define RGB_TILE          28, 39, 59
+#define RGB_TILE_PRESSED  38, 53, 80
+#define RGB_CTA           22, 163, 74
+#define RGB_CTA_PRESSED   21, 128, 61
+#define RGB_CTA_BORDER    74, 222, 128
+#define RGB_SEL_FILL      25, 50, 40
+#define RGB_SEL_ACCENT    52, 211, 153
+#define RGB_SEL_BORDER    46, 111, 82
+#define RGB_EMERALD_BG    20, 83, 45
+#define RGB_EMERALD_FG    74, 222, 128
+#define RGB_SKY_BG        12, 74, 110
+#define RGB_SKY_FG        56, 189, 248
+#define RGB_AMBER_BG      69, 26, 3
+#define RGB_AMBER_FG      251, 191, 36
+#define RGB_RED_BG        69, 10, 10
+#define RGB_RED_FG        248, 113, 113
+#define RGB_NEUTRAL_BG    30, 41, 59
+#define RGB_NEUTRAL_FG    148, 163, 184
+
+static const SDL_Color UI_WHITE = { 242, 246, 252, 255 };
+static const SDL_Color UI_TEXT = { 226, 232, 240, 255 };
+static const SDL_Color UI_MUTED = { 148, 163, 184, 255 };
+static const SDL_Color UI_EMERALD = { 74, 222, 128, 255 };
+static const SDL_Color UI_BRIGHT_EMERALD = { 52, 211, 153, 255 };
+static const SDL_Color UI_SKY = { 56, 189, 248, 255 };
+static const SDL_Color UI_AMBER = { 251, 191, 36, 255 };
+static const SDL_Color UI_RED = { 248, 113, 113, 255 };
+
 // --- Rendering helpers ---
+static int text_width(TTF_Font *f, const char *txt) {
+    if (!f || !txt || !*txt) return 0;
+    int w = 0, h = 0;
+    if (TTF_SizeUTF8(f, txt, &w, &h) != 0) return 0;
+    return w;
+}
+
 static void draw_text(TTF_Font *f, const char *txt, int x, int y, SDL_Color col) {
     if (!f || !txt || !*txt) return;
     SDL_Surface *s = TTF_RenderUTF8_Blended(f, txt, col);
@@ -122,7 +344,29 @@ static void draw_text(TTF_Font *f, const char *txt, int x, int y, SDL_Color col)
     SDL_FreeSurface(s);
 }
 
+static void draw_text_clipped(TTF_Font *f, const char *txt, int x, int y, int max_w, SDL_Color col) {
+    if (!f || !txt || !*txt || max_w <= 0) return;
+    SDL_Surface *s = TTF_RenderUTF8_Blended(f, txt, col);
+    if (!s) return;
+    SDL_Texture *t = SDL_CreateTextureFromSurface(sdl_ren, s);
+    SDL_Rect clip = { x, y, max_w, s->h };
+    SDL_Rect dst = { x, y, s->w, s->h };
+    SDL_RenderSetClipRect(sdl_ren, &clip);
+    SDL_RenderCopy(sdl_ren, t, NULL, &dst);
+    SDL_RenderSetClipRect(sdl_ren, NULL);
+    SDL_DestroyTexture(t);
+    SDL_FreeSurface(s);
+}
+
+static void draw_text_centered(TTF_Font *f, const char *txt, int x, int y, int w, int h, SDL_Color col) {
+    if (!f || !txt || !*txt) return;
+    int tw = 0, th = 0;
+    if (TTF_SizeUTF8(f, txt, &tw, &th) != 0) return;
+    draw_text(f, txt, x + (w - tw) / 2, y + (h - th) / 2, col);
+}
+
 static void draw_rect(int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    if (w <= 0 || h <= 0) return;
     SDL_SetRenderDrawColor(sdl_ren, r, g, b, a);
     SDL_Rect rc = { x, y, w, h };
     SDL_RenderFillRect(sdl_ren, &rc);
@@ -134,36 +378,282 @@ static void draw_outline(int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b, 
     SDL_RenderDrawRect(sdl_ren, &rc);
 }
 
+static void draw_rrect(int x, int y, int w, int h, int rad, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    if (w <= 0 || h <= 0) return;
+    if (rad < 0) rad = 0;
+    if (rad > w / 2) rad = w / 2;
+    if (rad > h / 2) rad = h / 2;
+    if (rad == 0) { draw_rect(x, y, w, h, r, g, b, a); return; }
+    SDL_SetRenderDrawColor(sdl_ren, r, g, b, a);
+    for (int i = 0; i < rad; i++) {
+        int dy = rad - 1 - i;
+        int inset = rad - (int)floor(sqrt((double)(rad * rad - dy * dy)));
+        int rw = w - 2 * inset;
+        if (rw <= 0) continue;
+        SDL_Rect top = { x + inset, y + i, rw, 1 };
+        SDL_Rect bot = { x + inset, y + h - 1 - i, rw, 1 };
+        SDL_RenderFillRect(sdl_ren, &top);
+        if (bot.y != top.y) SDL_RenderFillRect(sdl_ren, &bot);
+    }
+    if (h > 2 * rad) {
+        SDL_Rect mid = { x, y + rad, w, h - 2 * rad };
+        SDL_RenderFillRect(sdl_ren, &mid);
+    }
+}
+
+static void draw_rrect_outline(int x, int y, int w, int h, int rad, Uint8 r, Uint8 g, Uint8 b, Uint8 a) {
+    if (w <= 0 || h <= 0) return;
+    if (rad < 0) rad = 0;
+    if (rad > w / 2) rad = w / 2;
+    if (rad > h / 2) rad = h / 2;
+    SDL_SetRenderDrawColor(sdl_ren, r, g, b, a);
+    if (rad == 0) {
+        SDL_Rect rc = { x, y, w, h };
+        SDL_RenderDrawRect(sdl_ren, &rc);
+        return;
+    }
+    if (w - 2 * rad > 0) {
+        SDL_RenderDrawLine(sdl_ren, x + rad, y, x + w - 1 - rad, y);
+        SDL_RenderDrawLine(sdl_ren, x + rad, y + h - 1, x + w - 1 - rad, y + h - 1);
+    }
+    if (h - 2 * rad > 0) {
+        SDL_RenderDrawLine(sdl_ren, x, y + rad, x, y + h - 1 - rad);
+        SDL_RenderDrawLine(sdl_ren, x + w - 1, y + rad, x + w - 1, y + h - 1 - rad);
+    }
+    for (int c = 0; c < 4; c++) {
+        int px = (c & 1) ? x + w - 1 - rad : x + rad;
+        int py = (c & 2) ? y + h - 1 : y;
+        int ex = (c & 1) ? x + w - 1 : x;
+        int ey = (c & 2) ? y + h - 1 - rad : y + rad;
+        for (int i = 0; i < rad; i++) {
+            int dy = rad - 1 - i;
+            int inset = rad - (int)floor(sqrt((double)(rad * rad - dy * dy)));
+            int nx = (c & 1) ? x + w - 1 - inset : x + inset;
+            int ny = (c & 2) ? y + h - 1 - i : y + i;
+            SDL_RenderDrawLine(sdl_ren, px, py, nx, ny);
+            px = nx; py = ny;
+        }
+        SDL_RenderDrawLine(sdl_ren, px, py, ex, ey);
+    }
+}
+
+static int draw_pill(TTF_Font *f, const char *txt, int x, int y, int h, Uint8 br, Uint8 bg, Uint8 bb, SDL_Color fg) {
+    int tw = text_width(f, txt);
+    int w = tw + 18;
+    draw_rrect(x, y, w, h, h / 2, br, bg, bb, 255);
+    draw_text_centered(f, txt, x, y, w, h, fg);
+    return w;
+}
+
+static void draw_btn(int x, int y, int w, int h, const char *label, int style, int pressed) {
+    Uint8 r, g, b, br, bg, bb;
+    switch (style) {
+    case 1: r = pressed ? 21 : 22; g = pressed ? 128 : 163; b = pressed ? 61 : 74;
+            br = 74; bg = 222; bb = 128; break;
+    case 2: r = pressed ? 7 : 14; g = pressed ? 89 : 116; b = pressed ? 133 : 144;
+            br = 56; bg = 189; bb = 248; break;
+    case 3: r = pressed ? 127 : 153; g = pressed ? 29 : 27; b = pressed ? 29 : 27;
+            br = 248; bg = 113; bb = 113; break;
+    case 4: r = pressed ? 28 : 20; g = pressed ? 39 : 28; b = pressed ? 59 : 43;
+            br = 36; bg = 48; bb = 71; break;
+    default: r = pressed ? 38 : 28; g = pressed ? 53 : 39; b = pressed ? 80 : 59;
+             br = 36; bg = 48; bb = 71; break;
+    }
+    int rad = h >= 40 ? 12 : 8;
+    draw_rrect(x, y, w, h, rad, r, g, b, 255);
+    draw_rrect_outline(x, y, w, h, rad, br, bg, bb, 255);
+    int inset = rad > 2 ? rad : 2;
+    if (w > inset * 2 + 2)
+        draw_rect(x + inset, y + 1, w - inset * 2, 1, 255, 255, 255, pressed ? 16 : 34);
+    TTF_Font *f = h >= 48 ? f_med : f_sm;
+    draw_text_centered(f, label, x, y, w, h, UI_WHITE);
+}
+
+static void draw_scrollbar(int x, int y, int h, int scroll, int visible, int total) {
+    if (total <= visible || h <= 0) return;
+    draw_rrect(x, y, 6, h, 3, RGB_LINE, 255);
+    int thumb_h = (int)((long long)h * visible / total);
+    if (thumb_h < 24) thumb_h = 24;
+    if (thumb_h > h) thumb_h = h;
+    int max_sc = total - visible;
+    int ty = y;
+    if (max_sc > 0) {
+        if (scroll < 0) scroll = 0;
+        if (scroll > max_sc) scroll = max_sc;
+        ty = y + (int)((long long)(h - thumb_h) * scroll / max_sc);
+    }
+    draw_rrect(x, ty, 6, thumb_h, 3, RGB_CTA_BORDER, 255);
+}
+
+static void draw_mc_icon(int x, int y, int sz) {
+    int cell = sz / 9;
+    if (cell < 1) cell = 1;
+    int px = x + (sz - cell * 9) / 2;
+    int py = y + (sz - cell * 9) / 2;
+    for (int r = 0; r < 9; r++) {
+        for (int c = 0; c < 9; c++) {
+            Uint8 cr, cg, cb;
+            if (r == 0 || c == 0 || r == 8 || c == 8) {
+                cr = 17; cg = 24; cb = 39;
+            } else if (r <= 2) {
+                if ((r == 1 && (c == 2 || c == 5 || c == 7)) || (r == 2 && (c == 4 || c == 6))) {
+                    cr = 74; cg = 222; cb = 128;
+                } else if (r == 2 && (c == 2 || c == 5)) {
+                    cr = 21; cg = 128; cb = 61;
+                } else {
+                    cr = 34; cg = 197; cb = 94;
+                }
+            } else if (r == 3) {
+                if (c == 2 || c == 5 || c == 7) { cr = 22; cg = 163; cb = 74; }
+                else { cr = 125; cg = 79; cb = 50; }
+            } else if (r <= 7) {
+                int hsh = (r * 7 + c * 11) % 9;
+                if (hsh == 0 || hsh == 4) { cr = 94; cg = 58; cb = 36; }
+                else if (hsh == 2 || hsh == 7) { cr = 156; cg = 102; cb = 64; }
+                else { cr = 125; cg = 79; cb = 50; }
+            } else {
+                cr = 62; cg = 39; cb = 35;
+            }
+            draw_rect(px + c * cell, py + r * cell, cell, cell, cr, cg, cb, 255);
+        }
+    }
+    draw_rrect_outline(x - 1, y - 1, sz + 2, sz + 2, 6, RGB_BORDER, 255);
+}
+
+static void draw_battery_widget(int x, int y, u32 pct, PsmChargerType chg) {
+    if (pct > 100) pct = 100;
+    int charging = chg != PsmChargerType_Unconnected;
+    Uint8 cr, cg, cb;
+    if (charging) { cr = 74; cg = 222; cb = 128; }
+    else if (pct <= 20) { cr = 248; cg = 113; cb = 113; }
+    else { cr = 226; cg = 232; cb = 240; }
+    draw_rrect(x, y, 40, 20, 5, RGB_CARD, 255);
+    draw_rrect_outline(x, y, 40, 20, 5, 100, 116, 139, 255);
+    draw_rrect(x + 41, y + 6, 3, 8, 1, 100, 116, 139, 255);
+    int fill_w = (int)(34 * pct / 100);
+    if (fill_w < 1 && pct > 0) fill_w = 1;
+    if (fill_w > 0) draw_rrect(x + 3, y + 3, fill_w, 14, 3, cr, cg, cb, 255);
+    char buf[32];
+    if (charging) snprintf(buf, sizeof buf, "%u%% CHG", (unsigned)pct);
+    else snprintf(buf, sizeof buf, "%u%%", (unsigned)pct);
+    SDL_Color tc = { cr, cg, cb, 255 };
+    draw_text(f_sm, buf, x + 52, y + 1, tc);
+}
+
+// --- Touch engine (tap vs drag-scroll + press feedback) ---
+typedef struct {
+    int active;
+    SDL_FingerID fid;
+    int down_x, down_y;
+    int x, y;
+    int dragging;
+    int drag_dy;
+    int tapped;
+    int tap_x, tap_y;
+    int changed;
+} TouchState;
+
+static void poll_touch(TouchState *ts) {
+    ts->drag_dy = 0;
+    ts->tapped = 0;
+    ts->changed = 0;
+    SDL_Event ev;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_FINGERDOWN) {
+            if (!ts->active) {
+                int nx = (int)(ev.tfinger.x * 1280.0f);
+                int ny = (int)(ev.tfinger.y * 720.0f);
+                ts->active = 1;
+                ts->fid = ev.tfinger.fingerId;
+                ts->down_x = ts->x = nx;
+                ts->down_y = ts->y = ny;
+                ts->dragging = 0;
+                ts->drag_dy = 0;
+                ts->changed = 1;
+            }
+        } else if (ev.type == SDL_FINGERMOTION) {
+            if (ts->active && ev.tfinger.fingerId == ts->fid) {
+                int nx = (int)(ev.tfinger.x * 1280.0f);
+                int ny = (int)(ev.tfinger.y * 720.0f);
+                ts->drag_dy += ny - ts->y;
+                ts->x = nx;
+                ts->y = ny;
+                if (abs(nx - ts->down_x) + abs(ny - ts->down_y) > 16) ts->dragging = 1;
+                ts->changed = 1;
+            }
+        } else if (ev.type == SDL_FINGERUP) {
+            if (ts->active && ev.tfinger.fingerId == ts->fid) {
+                int nx = (int)(ev.tfinger.x * 1280.0f);
+                int ny = (int)(ev.tfinger.y * 720.0f);
+                ts->x = nx;
+                ts->y = ny;
+                if (!ts->dragging) {
+                    ts->tapped = 1;
+                    ts->tap_x = nx;
+                    ts->tap_y = ny;
+                }
+                ts->active = 0;
+                ts->dragging = 0;
+                ts->changed = 1;
+            }
+        }
+    }
+}
+
+static int pt_in(int px, int py, int x, int y, int w, int h) {
+    return px >= x && px < x + w && py >= y && py < y + h;
+}
+
+static int touch_pressed(const TouchState *ts, int x, int y, int w, int h) {
+    return ts->active && !ts->dragging && pt_in(ts->x, ts->y, x, y, w, h);
+}
+
+static int touch_tapped(const TouchState *ts, int x, int y, int w, int h) {
+    return ts->tapped && pt_in(ts->tap_x, ts->tap_y, x, y, w, h);
+}
+
+static int progress_cancel_touched(void) {
+    SDL_Event ev;
+    int hit = 0;
+    while (SDL_PollEvent(&ev)) {
+        if (ev.type == SDL_FINGERDOWN) {
+            int nx = (int)(ev.tfinger.x * 1280.0f);
+            int ny = (int)(ev.tfinger.y * 720.0f);
+            if (pt_in(nx, ny, 520, 444, 240, 40)) hit = 1;
+        }
+    }
+    return hit;
+}
+
 static void render_progress_screen(const char *title, const char *detail, int cur, int total, curl_off_t dlnow, curl_off_t dltotal) {
-    SDL_SetRenderDrawColor(sdl_ren, 16, 19, 26, 255);
+    SDL_SetRenderDrawColor(sdl_ren, RGB_BG, 255);
     SDL_RenderClear(sdl_ren);
-    draw_rect(140, 220, 1000, 260, 26, 31, 42, 255);
-    draw_outline(140, 220, 1000, 260, 74, 222, 128, 255);
-    SDL_Color white = { 242, 246, 252, 255 };
-    SDL_Color green = { 74, 222, 128, 255 };
-    SDL_Color muted = { 160, 174, 192, 255 };
-    draw_text(f_big, title, 180, 252, green);
-    draw_text(f_med, detail, 180, 310, white);
-    draw_rect(180, 366, 920, 34, 40, 46, 60, 255);
+    draw_rrect(140, 200, 1000, 300, 18, RGB_CARD, 255);
+    draw_rrect_outline(140, 200, 1000, 300, 18, RGB_BORDER, 255);
+    draw_text_clipped(f_big, title, 180, 228, 920, UI_EMERALD);
+    draw_text_clipped(f_med, detail, 180, 286, 920, UI_WHITE);
     double bytes_pct = dltotal > 0 ? (double)dlnow / (double)dltotal : 0.0;
     if (bytes_pct < 0) bytes_pct = 0;
     if (bytes_pct > 1) bytes_pct = 1;
     double frac = total > 0 ? ((double)(cur > 0 ? cur - 1 : 0) + bytes_pct) / (double)total : bytes_pct;
     if (frac < 0) frac = 0;
     if (frac > 1) frac = 1;
-    draw_rect(182, 368, (int)(916 * frac), 30, 74, 222, 128, 255);
+    draw_rrect(180, 342, 920, 30, 15, RGB_TILE, 255);
+    int fill_w = (int)(920 * frac);
+    if (fill_w > 0) draw_rrect(180, 342, fill_w, 30, 15, RGB_CTA_BORDER, 255);
     char sub[128];
     if (total > 0) {
-        snprintf(sub, sizeof sub, "%d / %d (%d%%)   [Hold B to cancel]", cur, total, (int)(frac * 100.0));
+        snprintf(sub, sizeof sub, "%d / %d (%d%%)", cur, total, (int)(frac * 100.0));
     } else if (dltotal > 0) {
-        snprintf(sub, sizeof sub, "%.1f / %.1f MB (%d%%)   [Hold B to cancel]",
+        snprintf(sub, sizeof sub, "%.1f / %.1f MB (%d%%)",
                  (double)dlnow / (1024.0 * 1024.0), (double)dltotal / (1024.0 * 1024.0), (int)(frac * 100.0));
     } else if (dlnow > 0) {
-        snprintf(sub, sizeof sub, "%.1f MB ...   [Hold B to cancel]", (double)dlnow / (1024.0 * 1024.0));
+        snprintf(sub, sizeof sub, "%.1f MB ...", (double)dlnow / (1024.0 * 1024.0));
     } else {
-        snprintf(sub, sizeof sub, "Connecting...   [Hold B to cancel]");
+        snprintf(sub, sizeof sub, "Connecting...");
     }
-    draw_text(f_sm, sub, 180, 418, muted);
+    draw_text(f_sm, sub, 180, 392, UI_MUTED);
+    draw_btn(520, 444, 240, 40, "Cancel [Hold B]", 4, 0);
     SDL_RenderPresent(sdl_ren);
 }
 
@@ -204,6 +694,7 @@ typedef struct {
 static int dl_xfer_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
     (void)ultotal; (void)ulnow;
     DlProg *dp = (DlProg *)clientp;
+    if (progress_cancel_touched()) { dp->cancelled = 1; return 1; }
     u64 now = armGetSystemTick();
     if (armTicksToNs(now - dp->last_draw) > 80000000ull) {
         dp->last_draw = now;
@@ -279,6 +770,87 @@ static int download_file(const char *url, const char *dst, const char *title, co
     }
     unlink(dst);
     rename(tmp, dst);
+    return 0;
+}
+
+static int prepare_legacy_libs(char *classpath, size_t capacity) {
+    static const char *const paths[] = {
+        "/libraries/org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1.jar",
+        "/libraries/org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar",
+        "/libraries/org/lwjgl/lwjgl-opengl/3.4.1/lwjgl-opengl-3.4.1.jar",
+        "/libraries/org/lwjgl/lwjgl-openal/3.4.1/lwjgl-openal-3.4.1.jar",
+        LEGACY_UTIL,
+    };
+    static const long long sizes[] = {1157957, 151893, 937660, 153919, 173360};
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+        char path[512], url[512];
+        snprintf(path, sizeof path, "%s%s", LX_ROOT, paths[i]);
+        if (file_exists_nonempty(path, sizes[i])) continue;
+        snprintf(url, sizeof url, "https://libraries.minecraft.net%s", paths[i] + strlen("/libraries"));
+        int rc = download_file(url, path, "Downloading Minecraft 1.5.2 libraries", paths[i], 0, 0);
+        if (rc) return rc;
+        if (!file_exists_nonempty(path, sizes[i])) return -1;
+    }
+
+    const char *bridge = LX_ROOT LEGACY_BRIDGE;
+    mkdirs_parent(bridge);
+    FILE *f = fopen(bridge, "wb");
+    if (!f) return -1;
+    int failed = fwrite(legacy152_bin, 1, legacy152_bin_size, f) != legacy152_bin_size;
+    failed |= fclose(f) != 0;
+    if (failed) return -1;
+    snprintf(classpath, capacity, "-Djava.class.path=" LEGACY_BRIDGE ":%s:%s:%s:%s",
+             paths[0], paths[1], paths[2], paths[3]);
+    return 0;
+}
+
+static int safe_resource_path(const char *path) {
+    for (const char *component = path;;) {
+        size_t length = strcspn(component, "/");
+        if (!length || (length == 1 && component[0] == '.') ||
+            (length == 2 && component[0] == '.' && component[1] == '.') ||
+            memchr(component, ':', length) || memchr(component, '\\', length)) return 0;
+        if (!component[length]) return 1;
+        component += length + 1;
+    }
+}
+
+static int copy_legacy_assets(json_t *objects) {
+    static char buffer[64 * 1024];
+    const char *name;
+    json_t *asset;
+    json_object_foreach(objects, name, asset) {
+        const char *hash = json_string_value(json_object_get(asset, "hash"));
+        long long size = json_integer_value(json_object_get(asset, "size"));
+        if (!hash || strlen(hash) != 40 || strspn(hash, "0123456789abcdef") != 40 ||
+            !safe_resource_path(name) || size <= 0) continue;
+
+        char final[512], partial[520], object[512];
+        int len = snprintf(final, sizeof final, LX_ROOT LEGACY_DIRECTORY "/resources/%s", name);
+        if (len < 0 || (size_t)len >= sizeof final) return -1;
+        if (file_exists_nonempty(final, size)) continue;
+        snprintf(object, sizeof object, LX_ROOT "/assets/objects/%.2s/%s", hash, hash);
+        snprintf(partial, sizeof partial, "%s.part", final);
+        FILE *src = fopen(object, "rb");
+        if (!src) return -1;
+        mkdirs_parent(final);
+        FILE *dst = fopen(partial, "wb");
+        if (!dst) { fclose(src); return -1; }
+        size_t count;
+        long long copied = 0;
+        while ((count = fread(buffer, 1, sizeof buffer, src)) > 0) {
+            if (fwrite(buffer, 1, count, dst) != count) break;
+            copied += count;
+        }
+        int failed = ferror(src) || ferror(dst) || copied != size;
+        fclose(src);
+        failed |= fclose(dst) != 0;
+        if (!failed) {
+            unlink(final);
+            failed = rename(partial, final) != 0;
+        }
+        if (failed) { unlink(partial); return -1; }
+    }
     return 0;
 }
 
@@ -373,6 +945,7 @@ static void rebuild_filter(int *sel_idx) {
         else if (cfg.filter == 1) ok = !strcmp(v->type, "snapshot");
         else if (cfg.filter == 2) ok = 1;
         else if (cfg.filter == 3) ok = v->installed;
+        else if (cfg.filter == 4) ok = !strcmp(v->id, "1.5.2");
         if (!ok) continue;
         if (!strcmp(v->id, cfg.selected_ver)) match_cfg = n_vis;
         vis_idx[n_vis++] = i;
@@ -422,14 +995,56 @@ static int ci_contains(const char *hay, const char *needle) {
     return 0;
 }
 
-static int has_controller_mod(void) {
-    DIR *d = opendir(LX_ROOT "/mods");
+static void get_mc_ver_from_id(const char *ver_id, char *out, size_t cap) {
+    const char *s = ver_id ? ver_id : "";
+    if (!strncmp(s, "fabric-", 7)) s += 7;
+    snprintf(out, cap, "%s", s);
+}
+
+static int dir_has_mods(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *fn = de->d_name;
+        size_t len = strlen(fn);
+        if ((len > 4 && !strcasecmp(fn + len - 4, ".jar")) ||
+            (len > 13 && !strcasecmp(fn + len - 13, ".jar.disabled"))) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static void resolve_mods_dir(const char *ver_id, int for_write, char *host_dir, size_t hcap,
+                             char *linux_dir, size_t lcap) {
+    char mc_ver[64];
+    get_mc_ver_from_id(ver_id, mc_ver, sizeof mc_ver);
+    snprintf(host_dir, hcap, LX_ROOT "/mods/%s", mc_ver);
+    snprintf(linux_dir, lcap, "/mods/%s", mc_ver);
+    if (for_write) {
+        mkdir(LX_ROOT "/mods", 0777);
+        mkdir(host_dir, 0777);
+        return;
+    }
+    if (dir_has_mods(host_dir)) return;
+    if (dir_has_mods(LX_ROOT "/mods")) {
+        snprintf(host_dir, hcap, "%s", LX_ROOT "/mods");
+        snprintf(linux_dir, lcap, "/mods");
+    }
+}
+
+static int has_controller_mod(const char *mods_dir) {
+    DIR *d = opendir(mods_dir);
     if (!d) return 0;
     struct dirent *de;
     int found = 0;
     while ((de = readdir(d)) != NULL) {
         size_t len = strlen(de->d_name);
-        if (len < 5 || strcmp(de->d_name + len - 4, ".jar")) continue;
+        if (len < 5 || strcasecmp(de->d_name + len - 4, ".jar")) continue;
         if (ci_contains(de->d_name, "midnightcontrols") || ci_contains(de->d_name, "controlify")) {
             found = 1;
             break;
@@ -439,8 +1054,113 @@ static int has_controller_mod(void) {
     return found;
 }
 
+static int has_shader_mod(const char *mods_dir) {
+    DIR *d = opendir(mods_dir);
+    if (!d) return 0;
+    struct dirent *de;
+    int found = 0;
+    while ((de = readdir(d)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (len < 5 || strcasecmp(de->d_name + len - 4, ".jar")) continue;
+        if (ci_contains(de->d_name, "iris")) { found = 1; break; }
+    }
+    closedir(d);
+    return found;
+}
+
+static void mods_meta_path(const char *host_dir, char *out, size_t cap) {
+    snprintf(out, cap, "%s/mods_meta.json", host_dir);
+}
+
+static json_t *load_mods_meta(const char *host_dir) {
+    char path[768];
+    mods_meta_path(host_dir, path, sizeof path);
+    json_error_t err;
+    json_t *j = json_load_file(path, 0, &err);
+    if (!j || !json_is_object(j)) {
+        if (j) json_decref(j);
+        return json_object();
+    }
+    return j;
+}
+
+static void save_mods_meta(const char *host_dir, json_t *meta) {
+    char path[768];
+    mods_meta_path(host_dir, path, sizeof path);
+    mkdirs_parent(path);
+    json_dump_file(meta, path, JSON_INDENT(2));
+}
+
+static json_t *load_shaders_meta(void) {
+    json_error_t err;
+    json_t *j = json_load_file(LX_ROOT "/shaderpacks/shaders_meta.json", 0, &err);
+    if (!j || !json_is_object(j)) {
+        if (j) json_decref(j);
+        return json_object();
+    }
+    return j;
+}
+
+static void save_shaders_meta(json_t *meta) {
+    const char *path = LX_ROOT "/shaderpacks/shaders_meta.json";
+    mkdirs_parent(path);
+    json_dump_file(meta, path, JSON_INDENT(2));
+}
+
+static void mods_meta_remove_file(const char *host_dir, const char *filename) {
+    json_t *meta = load_mods_meta(host_dir);
+    const char *key;
+    json_t *val;
+    char found[256] = "";
+    void *iter = json_object_iter(meta);
+    while (iter) {
+        key = json_object_iter_key(iter);
+        val = json_object_iter_value(iter);
+        if (json_is_string(val)) {
+            const char *mapped = json_string_value(val);
+            size_t flen = strlen(filename);
+            int match = !strcmp(mapped, filename);
+            if (!match && flen > 9 && !strcmp(filename + flen - 9, ".disabled")) {
+                size_t mlen = strlen(mapped);
+                match = mlen == flen - 9 && !strncmp(mapped, filename, mlen);
+            }
+            if (match) { snprintf(found, sizeof found, "%s", key); break; }
+        }
+        iter = json_object_iter_next(meta, iter);
+    }
+    if (found[0]) {
+        json_object_del(meta, found);
+        save_mods_meta(host_dir, meta);
+    }
+    json_decref(meta);
+}
+
+static int key_eq(const char *s, size_t len, const char *lit) {
+    size_t l = strlen(lit);
+    return l == len && memcmp(s, lit, len) == 0;
+}
+
+// Minecraft's offline-mode player UUID: UUIDv3 (MD5) of "OfflinePlayer:" + username.
+static void offline_uuid(char out[40]) {
+    char input[64];
+    int len = snprintf(input, sizeof input, "OfflinePlayer:%s", cfg.username);
+    if (len < 0) len = 0;
+    if ((size_t)len >= sizeof input) len = (int)sizeof input - 1;
+    unsigned char h[16];
+    if (mbedtls_md5_ret((const unsigned char *)input, (size_t)len, h) != 0) memset(h, 0, sizeof h);
+    h[6] = (h[6] & 0x0f) | 0x30;
+    h[8] = (h[8] & 0x3f) | 0x80;
+    snprintf(out, 40, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             (unsigned)h[0], (unsigned)h[1], (unsigned)h[2], (unsigned)h[3],
+             (unsigned)h[4], (unsigned)h[5], (unsigned)h[6], (unsigned)h[7],
+             (unsigned)h[8], (unsigned)h[9], (unsigned)h[10], (unsigned)h[11],
+             (unsigned)h[12], (unsigned)h[13], (unsigned)h[14], (unsigned)h[15]);
+}
+
 static char *subst_vars(const char *src, const char *ver, const char *assets_idx) {
     static char buf[1024];
+    char uuid[40];
+    offline_uuid(uuid);
     char *d = buf, *end = buf + sizeof buf - 1;
     for (const char *s = src; *s && d < end;) {
         if (s[0] == '$' && s[1] == '{') {
@@ -448,18 +1168,18 @@ static char *subst_vars(const char *src, const char *ver, const char *assets_idx
             if (cl) {
                 size_t klen = (size_t)(cl - (s + 2));
                 const char *rep = "";
-                if (!strncmp(s + 2, "auth_player_name", klen)) rep = cfg.username;
-                else if (!strncmp(s + 2, "version_name", klen)) rep = ver;
-                else if (!strncmp(s + 2, "game_directory", klen)) rep = "/";
-                else if (!strncmp(s + 2, "assets_root", klen)) rep = "/assets";
-                else if (!strncmp(s + 2, "assets_index_name", klen)) rep = assets_idx;
-                else if (!strncmp(s + 2, "auth_uuid", klen)) rep = "00000000-0000-3000-8000-000000000000";
-                else if (!strncmp(s + 2, "auth_access_token", klen)) rep = "0";
-                else if (!strncmp(s + 2, "clientid", klen)) rep = "0";
-                else if (!strncmp(s + 2, "auth_xuid", klen)) rep = "0";
-                else if (!strncmp(s + 2, "user_type", klen)) rep = "msa";
-                else if (!strncmp(s + 2, "version_type", klen)) rep = "release";
-                else if (!strncmp(s + 2, "user_properties", klen)) rep = "{}";
+                if (key_eq(s + 2, klen, "auth_player_name")) rep = cfg.username;
+                else if (key_eq(s + 2, klen, "version_name")) rep = ver;
+                else if (key_eq(s + 2, klen, "game_directory")) rep = "/";
+                else if (key_eq(s + 2, klen, "assets_root")) rep = "/assets";
+                else if (key_eq(s + 2, klen, "assets_index_name")) rep = assets_idx;
+                else if (key_eq(s + 2, klen, "auth_uuid")) rep = uuid;
+                else if (key_eq(s + 2, klen, "auth_access_token")) rep = "0";
+                else if (key_eq(s + 2, klen, "clientid")) rep = "0";
+                else if (key_eq(s + 2, klen, "auth_xuid")) rep = "0";
+                else if (key_eq(s + 2, klen, "user_type")) rep = "msa";
+                else if (key_eq(s + 2, klen, "version_type")) rep = "release";
+                else if (key_eq(s + 2, klen, "user_properties")) rep = "{}";
                 size_t rl = strlen(rep);
                 if (d + rl < end) { memcpy(d, rep, rl); d += rl; }
                 s = cl + 1;
@@ -470,6 +1190,159 @@ static char *subst_vars(const char *src, const char *ver, const char *assets_idx
     }
     *d = 0;
     return strdup(buf);
+}
+
+static void push_arg(char **out_argv, int *n, int max_args, char *arg) {
+    if (!arg) return;
+    if (*n < max_args - 1) out_argv[(*n)++] = arg;
+    else free(arg);
+}
+
+typedef struct { char hash[48]; } AssetMiss;
+typedef struct {
+    CURL *easy;
+    FILE *f;
+    int task, active;
+    char dst[600], part[610];
+} AssetSlot;
+
+static int download_assets_parallel(AssetMiss *missing, int miss) {
+    if (miss <= 0) return 0;
+    int *state = calloc((size_t)miss, sizeof *state);
+    if (!state) return -1;
+    CURLM *multi = curl_multi_init();
+    if (!multi) { free(state); return -1; }
+    AssetSlot slots[6];
+    memset(slots, 0, sizeof slots);
+    for (int i = 0; i < 6; i++) {
+        slots[i].easy = make_curl();
+        slots[i].task = -1;
+        if (!slots[i].easy) {
+            for (int k = 0; k < i; k++) curl_easy_cleanup(slots[k].easy);
+            curl_multi_cleanup(multi);
+            free(state);
+            return -1;
+        }
+    }
+    int started = 0, active = 0, done = 0, cancelled = 0;
+    u64 last_draw = 0;
+    for (;;) {
+        while (started < miss && active < 6) {
+            int s = -1;
+            for (int i = 0; i < 6; i++) if (!slots[i].active) { s = i; break; }
+            if (s < 0) break;
+            AssetSlot *sl = &slots[s];
+            const char *hash = missing[started].hash;
+            snprintf(sl->dst, sizeof sl->dst, LX_ROOT "/assets/objects/%.2s/%s", hash, hash);
+            size_t dl = strlen(sl->dst);
+            memcpy(sl->part, sl->dst, dl);
+            memcpy(sl->part + dl, ".part", 6);
+            mkdirs_parent(sl->dst);
+            sl->f = fopen(sl->part, "wb");
+            if (!sl->f) {
+                state[started] = 2;
+                started++;
+                continue;
+            }
+            setvbuf(sl->f, NULL, _IOFBF, 65536);
+            char url[256];
+            snprintf(url, sizeof url, "https://resources.download.minecraft.net/%.2s/%s", hash, hash);
+            curl_easy_setopt(sl->easy, CURLOPT_URL, url);
+            curl_easy_setopt(sl->easy, CURLOPT_WRITEFUNCTION, write_file_cb);
+            curl_easy_setopt(sl->easy, CURLOPT_WRITEDATA, sl->f);
+            curl_easy_setopt(sl->easy, CURLOPT_NOPROGRESS, 1L);
+            curl_multi_add_handle(multi, sl->easy);
+            sl->task = started;
+            sl->active = 1;
+            state[started] = 1;
+            active++;
+            started++;
+        }
+        padUpdate(&pad);
+        if ((padGetButtons(&pad) & HidNpadButton_B) || progress_cancel_touched()) { cancelled = 1; break; }
+        u64 now = armGetSystemTick();
+        if (!last_draw || armTicksToNs(now - last_draw) >= 100000000ull) {
+            last_draw = now;
+            int cur = done + 1;
+            if (cur > miss) cur = miss;
+            render_progress_screen("Downloading Minecraft assets...", "Fetching missing objects in parallel",
+                                   cur, miss, 0, 0);
+        }
+        if (active == 0 && started >= miss) break;
+        int numfds = 0;
+        curl_multi_wait(multi, NULL, 0, 50, &numfds);
+        int running = 0;
+        curl_multi_perform(multi, &running);
+        CURLMsg *msg;
+        int left = 0;
+        while ((msg = curl_multi_info_read(multi, &left))) {
+            if (msg->msg != CURLMSG_DONE) continue;
+            CURL *e = msg->easy_handle;
+            AssetSlot *sl = NULL;
+            for (int i = 0; i < 6; i++)
+                if (slots[i].active && slots[i].easy == e) { sl = &slots[i]; break; }
+            if (!sl) continue;
+            int idx = sl->task;
+            CURLcode res = msg->data.result;
+            long http = 0;
+            curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &http);
+            int close_err = fclose(sl->f) != 0;
+            sl->f = NULL;
+            curl_multi_remove_handle(multi, e);
+            sl->active = 0;
+            sl->task = -1;
+            active--;
+            if (res == CURLE_OK && http >= 200 && http < 300 && !close_err) {
+                unlink(sl->dst);
+                if (rename(sl->part, sl->dst) == 0) { state[idx] = 3; done++; }
+                else { unlink(sl->part); state[idx] = 2; }
+            } else {
+                lx_logf("launcher: parallel asset fail rc=%d (%s) http=%ld\n", (int)res, curl_easy_strerror(res), http);
+                unlink(sl->part);
+                state[idx] = 2;
+            }
+        }
+    }
+    if (cancelled) {
+        for (int i = 0; i < 6; i++) {
+            if (!slots[i].active) continue;
+            curl_multi_remove_handle(multi, slots[i].easy);
+            if (slots[i].f) fclose(slots[i].f);
+            unlink(slots[i].part);
+            slots[i].active = 0;
+        }
+    }
+    for (int i = 0; i < 6; i++) {
+        if (slots[i].easy) curl_easy_cleanup(slots[i].easy);
+    }
+    curl_multi_cleanup(multi);
+    int rc = 0;
+    if (cancelled) rc = -2;
+    else {
+        for (int i = 0; i < miss; i++) {
+            if (state[i] != 2) continue;
+            const char *hash = missing[i].hash;
+            char dst[600], url[256];
+            snprintf(dst, sizeof dst, LX_ROOT "/assets/objects/%.2s/%s", hash, hash);
+            snprintf(url, sizeof url, "https://resources.download.minecraft.net/%.2s/%s", hash, hash);
+            int r = download_file(url, dst, "Downloading Minecraft assets...", hash, i + 1, miss);
+            if (r != 0) { rc = r == -2 ? -2 : -1; break; }
+            state[i] = 3;
+            done++;
+        }
+    }
+    free(state);
+    return rc;
+}
+
+static void write_asset_stamp(const char *ai_id, int total_objs, long long total_bytes) {
+    char stamp[600];
+    snprintf(stamp, sizeof stamp, LX_ROOT "/assets/indexes/%s.verified", ai_id);
+    mkdirs_parent(stamp);
+    FILE *f = fopen(stamp, "w");
+    if (!f) return;
+    fprintf(f, "%d %lld\n", total_objs, total_bytes);
+    if (fclose(f) != 0) unlink(stamp);
 }
 
 static int resolve_lib_info(json_t *lib, char *out_path, size_t path_cap, char *out_url, size_t url_cap, long long *out_sz) {
@@ -493,7 +1366,7 @@ static int resolve_lib_info(json_t *lib, char *out_path, size_t path_cap, char *
     char *c1 = strchr(copy, ':'); if (!c1) return 0; *c1++ = 0;
     char *c2 = strchr(c1, ':'); if (!c2) return 0; *c2++ = 0;
     char *c3 = strchr(c2, ':'); if (c3) *c3++ = 0;
-    char grp[128]; snprintf(grp, sizeof grp, "%s", copy);
+    char grp[256]; snprintf(grp, sizeof grp, "%.255s", copy);
     for (char *p = grp; *p; p++) if (*p == '.') *p = '/';
     if (c3 && *c3) snprintf(out_path, path_cap, "%s/%s/%s/%s-%s-%s.jar", grp, c1, c2, c1, c2, c3);
     else snprintf(out_path, path_cap, "%s/%s/%s/%s-%s.jar", grp, c1, c2, c1, c2);
@@ -536,7 +1409,7 @@ static int count_missing_libs(json_t *libs, char (*seen)[128], int *nseen, int m
         if (!resolve_lib_info(lib, lpath, sizeof lpath, lurl, sizeof lurl, &lsz)) continue;
         const char *lname = json_string_value(json_object_get(lib, "name"));
         if (ga_seen_add(seen, nseen, max_seen, lname)) continue;
-        char full[512]; snprintf(full, sizeof full, LX_ROOT "/libraries/%s", lpath);
+        char full[768]; snprintf(full, sizeof full, LX_ROOT "/libraries/%s", lpath);
         if (!file_exists_nonempty(full, lsz)) miss++;
     }
     return miss;
@@ -552,7 +1425,7 @@ static int process_libs(json_t *libs, char (*seen)[128], int *nseen, int max_see
         if (!resolve_lib_info(lib, lpath, sizeof lpath, lurl, sizeof lurl, &lsz)) continue;
         const char *lname = json_string_value(json_object_get(lib, "name"));
         if (ga_seen_add(seen, nseen, max_seen, lname)) continue;
-        char full[512]; snprintf(full, sizeof full, LX_ROOT "/libraries/%s", lpath);
+        char full[768]; snprintf(full, sizeof full, LX_ROOT "/libraries/%s", lpath);
         if (!file_exists_nonempty(full, lsz)) {
             if (!lurl[0]) continue;
             (*dl_cur)++;
@@ -568,6 +1441,7 @@ static int process_libs(json_t *libs, char (*seen)[128], int *nseen, int max_see
 
 static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args, char *errbuf, size_t errcap) {
     char vjson_path[512], vjar_path[512];
+    int legacy = !strcmp(v->id, "1.5.2");
     snprintf(vjson_path, sizeof vjson_path, LX_ROOT "/versions/%s/%s.json", v->id, v->id);
 
     if (!file_exists_nonempty(vjson_path, 0)) {
@@ -588,9 +1462,15 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
     json_t *parent_vj = NULL;
     const char *parent_id = json_string_value(json_object_get(vj, "inheritsFrom"));
     const char *jar_id = (parent_id && parent_id[0]) ? parent_id : v->id;
+    int fabric_profile = parent_id && parent_id[0];
+    char mods_host[600] = "", mods_linux[128] = "";
     lx_padkbm_enabled = 1;
-    if (parent_id && parent_id[0]) {
-        if (has_controller_mod()) {
+    lx_dxt_auto_enabled = 1;
+    if (fabric_profile) {
+        resolve_mods_dir(v->id, 0, mods_host, sizeof mods_host, mods_linux, sizeof mods_linux);
+        lx_dxt_auto_enabled = !has_shader_mod(mods_host);
+        if (!lx_dxt_auto_enabled) lx_logf("launcher: Iris shader mod detected, auto-DXT disabled\n");
+        if (has_controller_mod(mods_host)) {
             lx_padkbm_enabled = 0;
             lx_logf("launcher: controller mod detected, using native GLFW gamepad mode\n");
         }
@@ -617,30 +1497,47 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
     json_t *parent_libs = parent_vj ? json_object_get(parent_vj, "libraries") : NULL;
     size_t cp_cap = 131072;
     char *cp = malloc(cp_cap);
-    size_t cp_len = (size_t)snprintf(cp, cp_cap, "-Djava.class.path=");
-
-    char (*seen_cnt)[128] = calloc(256, 128);
-    char (*seen_dl)[128] = calloc(256, 128);
-    int nseen_cnt = 0, nseen_dl = 0;
-    int dl_total = count_missing_libs(libs, seen_cnt, &nseen_cnt, 256);
-    if (parent_libs) dl_total += count_missing_libs(parent_libs, seen_cnt, &nseen_cnt, 256);
-    free(seen_cnt);
-
-    int dl_cur = 0;
-    int lrc = process_libs(libs, seen_dl, &nseen_dl, 256, &cp, &cp_len, &cp_cap, &dl_cur, dl_total);
-    if (lrc == 0 && parent_libs)
-        lrc = process_libs(parent_libs, seen_dl, &nseen_dl, 256, &cp, &cp_len, &cp_cap, &dl_cur, dl_total);
-    free(seen_dl);
-    if (lrc != 0) {
-        free(cp);
+    if (!cp) {
         if (parent_vj) json_decref(parent_vj);
         json_decref(vj);
-        snprintf(errbuf, errcap, lrc == -2 ? "Cancelled" : "Library download failed");
+        snprintf(errbuf, errcap, "Out of memory preparing Java classpath");
         return -1;
     }
-    size_t jneed = cp_len + strlen("/versions/") + 2 * strlen(jar_id) + 8;
-    if (jneed >= cp_cap) { cp_cap = jneed + 1024; cp = realloc(cp, cp_cap); }
-    snprintf(cp + cp_len, cp_cap - cp_len, "/versions/%s/%s.jar", jar_id, jar_id);
+    if (legacy) {
+        int rc = prepare_legacy_libs(cp, cp_cap);
+        if (rc) {
+            free(cp);
+            if (parent_vj) json_decref(parent_vj);
+            json_decref(vj);
+            snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Minecraft 1.5.2 compatibility libraries unavailable");
+            return -1;
+        }
+    } else {
+        size_t cp_len = (size_t)snprintf(cp, cp_cap, "-Djava.class.path=");
+
+        char (*seen_cnt)[128] = calloc(256, 128);
+        char (*seen_dl)[128] = calloc(256, 128);
+        int nseen_cnt = 0, nseen_dl = 0;
+        int dl_total = count_missing_libs(libs, seen_cnt, &nseen_cnt, 256);
+        if (parent_libs) dl_total += count_missing_libs(parent_libs, seen_cnt, &nseen_cnt, 256);
+        free(seen_cnt);
+
+        int dl_cur = 0;
+        int lrc = process_libs(libs, seen_dl, &nseen_dl, 256, &cp, &cp_len, &cp_cap, &dl_cur, dl_total);
+        if (lrc == 0 && parent_libs)
+            lrc = process_libs(parent_libs, seen_dl, &nseen_dl, 256, &cp, &cp_len, &cp_cap, &dl_cur, dl_total);
+        free(seen_dl);
+        if (lrc != 0) {
+            free(cp);
+            if (parent_vj) json_decref(parent_vj);
+            json_decref(vj);
+            snprintf(errbuf, errcap, lrc == -2 ? "Cancelled" : "Library download failed");
+            return -1;
+        }
+        size_t jneed = cp_len + strlen("/versions/") + 2 * strlen(jar_id) + 8;
+        if (jneed >= cp_cap) { cp_cap = jneed + 1024; cp = realloc(cp, cp_cap); }
+        snprintf(cp + cp_len, cp_cap - cp_len, "/versions/%s/%s.jar", jar_id, jar_id);
+    }
 
     // 3. Assets index + asset objects
     json_t *ai = json_object_get(vj, "assetIndex");
@@ -656,61 +1553,134 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         if (rc != 0) { free(cp); if (parent_vj) json_decref(parent_vj); json_decref(vj); snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Asset index download failed"); return -1; }
     }
     json_t *aij = json_load_file(ai_path, 0, &jerr);
+    if (legacy && !json_is_object(json_object_get(aij, "objects"))) {
+        free(cp);
+        json_decref(aij);
+        if (parent_vj) json_decref(parent_vj);
+        json_decref(vj);
+        snprintf(errbuf, errcap, "Invalid Minecraft 1.5.2 resource index");
+        return -1;
+    }
     if (aij) {
         json_t *objs = json_object_get(aij, "objects");
-        int miss = 0;
+        int total_objs = 0;
+        long long total_bytes = 0;
         const char *k; json_t *val;
         json_object_foreach(objs, k, val) {
             const char *h = json_string_value(json_object_get(val, "hash"));
             long long sz = json_integer_value(json_object_get(val, "size"));
             if (!h || strlen(h) < 2) continue;
-            char ap[512]; snprintf(ap, sizeof ap, LX_ROOT "/assets/objects/%.2s/%s", h, h);
-            if (!file_exists_nonempty(ap, sz)) miss++;
+            total_objs++;
+            total_bytes += sz;
         }
-        int acur = 0;
+        char stamp_path[600];
+        snprintf(stamp_path, sizeof stamp_path, LX_ROOT "/assets/indexes/%s.verified", ai_id);
+        int stamp_ok = 0;
+        {
+            FILE *sf = fopen(stamp_path, "r");
+            int so = -1; long long sb = -1;
+            if (sf && fscanf(sf, "%d %lld", &so, &sb) == 2 && so == total_objs && sb == total_bytes) stamp_ok = 1;
+            if (sf) fclose(sf);
+        }
+        int miss = 0;
+        if (!stamp_ok) {
+            json_object_foreach(objs, k, val) {
+                const char *h = json_string_value(json_object_get(val, "hash"));
+                long long sz = json_integer_value(json_object_get(val, "size"));
+                if (!h || strlen(h) < 2) continue;
+                char ap[512]; snprintf(ap, sizeof ap, LX_ROOT "/assets/objects/%.2s/%s", h, h);
+                if (!file_exists_nonempty(ap, sz)) miss++;
+            }
+        }
         if (miss > 0) {
+            AssetMiss *missing = calloc((size_t)miss, sizeof *missing);
+            if (!missing) {
+                free(cp); json_decref(aij);
+                if (parent_vj) json_decref(parent_vj);
+                json_decref(vj);
+                snprintf(errbuf, errcap, "Out of memory preparing asset downloads");
+                return -1;
+            }
+            int mi = 0;
             json_object_foreach(objs, k, val) {
                 const char *h = json_string_value(json_object_get(val, "hash"));
                 long long sz = json_integer_value(json_object_get(val, "size"));
                 if (!h || strlen(h) < 2) continue;
                 char ap[512]; snprintf(ap, sizeof ap, LX_ROOT "/assets/objects/%.2s/%s", h, h);
                 if (file_exists_nonempty(ap, sz)) continue;
-                acur++;
-                char aurl[256]; snprintf(aurl, sizeof aurl, "https://resources.download.minecraft.net/%.2s/%s", h, h);
-                int rc = download_file(aurl, ap, "Downloading Minecraft assets...", k, acur, miss);
-                if (rc != 0) { free(cp); json_decref(aij); if (parent_vj) json_decref(parent_vj); json_decref(vj); snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Asset download failed"); return -1; }
+                int dup = 0;
+                for (int j = 0; j < mi; j++)
+                    if (!strcmp(missing[j].hash, h)) { dup = 1; break; }
+                if (dup) continue;
+                if (mi < miss) {
+                    snprintf(missing[mi].hash, sizeof missing[mi].hash, "%s", h);
+                    mi++;
+                }
+            }
+            int arc = download_assets_parallel(missing, mi);
+            free(missing);
+            if (arc != 0) {
+                free(cp); json_decref(aij);
+                if (parent_vj) json_decref(parent_vj);
+                json_decref(vj);
+                snprintf(errbuf, errcap, arc == -2 ? "Cancelled" : "Asset download failed");
+                return -1;
             }
         }
+        if (legacy && copy_legacy_assets(objs) != 0) {
+            free(cp);
+            json_decref(aij);
+            if (parent_vj) json_decref(parent_vj);
+            json_decref(vj);
+            snprintf(errbuf, errcap, "Could not install Minecraft 1.5.2 resources");
+            return -1;
+        }
+        if (!stamp_ok) write_asset_stamp(ai_id, total_objs, total_bytes);
         json_decref(aij);
     }
 
     // 4. Construct JVM + Minecraft argv
     int n = 0;
     char xmx[32]; snprintf(xmx, sizeof xmx, "-Xmx%dm", cfg.ram_mb);
-    out_argv[n++] = strdup("/jre/bin/java");
-    out_argv[n++] = strdup("-Djava.home=/jre");
-    out_argv[n++] = strdup("-Djava.io.tmpdir=/tmp");
-    out_argv[n++] = strdup("-Duser.home=/");
-    out_argv[n++] = strdup("-Djava.awt.headless=true");
-    out_argv[n++] = strdup("-Dorg.lwjgl.librarypath=/jre/lib");
-    out_argv[n++] = strdup("-Djava.library.path=/jre/lib");
-    out_argv[n++] = strdup("-Dorg.lwjgl.system.allocator=system");
-    out_argv[n++] = strdup("-Dorg.lwjgl.util.NoChecks=true");
-    out_argv[n++] = strdup("-Djava.net.preferIPv4Stack=true");
-    out_argv[n++] = strdup("-Xms256m");
-    out_argv[n++] = strdup(xmx);
-    out_argv[n++] = strdup("-XX:+UnlockDiagnosticVMOptions");
-    out_argv[n++] = strdup("-XX:-ImplicitNullChecks");
-    out_argv[n++] = strdup("-XX:-UseFastJNIAccessors");
-    out_argv[n++] = strdup("-XX:-SegmentedCodeCache");
-    out_argv[n++] = strdup("-XX:ReservedCodeCacheSize=48m");
-    out_argv[n++] = strdup("-XX:-UseCompressedClassPointers");
-    out_argv[n++] = strdup("-XX:-UseCompactObjectHeaders");
-    out_argv[n++] = strdup("-XX:+UseSerialGC");
-    out_argv[n++] = strdup("-XX:MinHeapFreeRatio=15");
-    out_argv[n++] = strdup("-XX:MaxHeapFreeRatio=30");
-    out_argv[n++] = strdup("-XX:+UnlockExperimentalVMOptions");
-    out_argv[n++] = strdup("-XX:-VMContinuations");
+    char xms[32]; snprintf(xms, sizeof xms, "-Xms%dm", cfg.ram_mb >= 896 ? 384 : 256);
+    push_arg(out_argv, &n, max_args, strdup("/jre/bin/java"));
+    push_arg(out_argv, &n, max_args, strdup("-Djava.home=/jre"));
+    push_arg(out_argv, &n, max_args, strdup("-Djava.io.tmpdir=/tmp"));
+    push_arg(out_argv, &n, max_args, strdup("-Duser.home=/"));
+    push_arg(out_argv, &n, max_args, strdup("-Djava.awt.headless=true"));
+    push_arg(out_argv, &n, max_args, strdup("-Dorg.lwjgl.librarypath=/jre/lib"));
+    push_arg(out_argv, &n, max_args, strdup("-Djava.library.path=/jre/lib"));
+    push_arg(out_argv, &n, max_args, strdup("-Dorg.lwjgl.system.allocator=system"));
+    push_arg(out_argv, &n, max_args, strdup("-Dorg.lwjgl.util.NoChecks=true"));
+    push_arg(out_argv, &n, max_args, strdup("-Djava.net.preferIPv4Stack=true"));
+    if (fabric_profile) {
+        char mods_arg[256];
+        snprintf(mods_arg, sizeof mods_arg, "-Dfabric.modsFolder=%s", mods_linux);
+        push_arg(out_argv, &n, max_args, strdup(mods_arg));
+    }
+    push_arg(out_argv, &n, max_args, strdup(xms));
+    push_arg(out_argv, &n, max_args, strdup(xmx));
+    push_arg(out_argv, &n, max_args, strdup("-XX:NewRatio=2"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:SurvivorRatio=6"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:+UnlockDiagnosticVMOptions"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:-ImplicitNullChecks"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:-UseFastJNIAccessors"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:-SegmentedCodeCache"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:ReservedCodeCacheSize=64m"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:-UseCompressedClassPointers"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:-UseCompactObjectHeaders"));
+    if (cfg.gc_mode == 1) {
+        push_arg(out_argv, &n, max_args, strdup("-XX:+UseParallelGC"));
+        push_arg(out_argv, &n, max_args, strdup("-XX:ParallelGCThreads=2"));
+    } else {
+        push_arg(out_argv, &n, max_args, strdup("-XX:+UseSerialGC"));
+    }
+    push_arg(out_argv, &n, max_args, strdup("-XX:MinHeapFreeRatio=20"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:MaxHeapFreeRatio=60"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:+UnlockExperimentalVMOptions"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:-VMContinuations"));
+    if (lx_perf_enabled)
+        push_arg(out_argv, &n, max_args, strdup("-Xlog:gc,safepoint=info:stdout:uptimemillis,tags"));
 
     json_t *args_obj = json_object_get(vj, "arguments");
     json_t *child_jvm = json_object_get(args_obj, "jvm");
@@ -719,14 +1689,32 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         for (size_t i = 0; i < nj && n < max_args - 4; i++) {
             const char *js = json_string_value(json_array_get(child_jvm, i));
             if (js && (!strncmp(js, "-D", 2) || !strncmp(js, "-XX:", 4)))
-                out_argv[n++] = strdup(js);
+                push_arg(out_argv, &n, max_args, strdup(js));
         }
     }
-    out_argv[n++] = cp;
+    push_arg(out_argv, &n, max_args, cp);
+
+    if (legacy) {
+        char height[16];
+        int requested = game_heights[cfg.video_mode];
+        if (requested == 0)
+            requested = appletGetOperationMode() == AppletOperationMode_Console ? 720 : 540;
+        snprintf(height, sizeof height, "%d", requested);
+        push_arg(out_argv, &n, max_args, strdup("net.mcnx.legacy.Launch"));
+        push_arg(out_argv, &n, max_args, strdup("/versions/1.5.2/1.5.2.jar"));
+        push_arg(out_argv, &n, max_args, strdup(LEGACY_UTIL));
+        push_arg(out_argv, &n, max_args, strdup(LEGACY_DIRECTORY));
+        push_arg(out_argv, &n, max_args, strdup(cfg.username));
+        push_arg(out_argv, &n, max_args, strdup(height));
+        if (n < max_args) out_argv[n] = NULL;
+        if (parent_vj) json_decref(parent_vj);
+        json_decref(vj);
+        return n;
+    }
 
     const char *mc = json_string_value(json_object_get(vj, "mainClass"));
     if (!mc && parent_vj) mc = json_string_value(json_object_get(parent_vj, "mainClass"));
-    out_argv[n++] = strdup(mc ? mc : "net.minecraft.client.main.Main");
+    push_arg(out_argv, &n, max_args, strdup(mc ? mc : "net.minecraft.client.main.Main"));
 
     json_t *game_args = json_object_get(args_obj, "game");
     if ((!json_is_array(game_args) || json_array_size(game_args) == 0) && parent_vj)
@@ -736,15 +1724,15 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         for (size_t i = 0; i < ng && n < max_args - 1; i++) {
             json_t *it = json_array_get(game_args, i);
             if (json_is_string(it)) {
-                out_argv[n++] = subst_vars(json_string_value(it), v->id, ai_id);
+                push_arg(out_argv, &n, max_args, subst_vars(json_string_value(it), v->id, ai_id));
             } else if (json_is_object(it) && rules_allow_linux(json_object_get(it, "rules"))) {
                 json_t *val = json_object_get(it, "value");
-                if (json_is_string(val)) out_argv[n++] = subst_vars(json_string_value(val), v->id, ai_id);
+                if (json_is_string(val)) push_arg(out_argv, &n, max_args, subst_vars(json_string_value(val), v->id, ai_id));
                 else if (json_is_array(val)) {
                     size_t nv = json_array_size(val);
                     for (size_t k = 0; k < nv && n < max_args - 1; k++) {
                         const char *sv = json_string_value(json_array_get(val, k));
-                        if (sv) out_argv[n++] = subst_vars(sv, v->id, ai_id);
+                        if (sv) push_arg(out_argv, &n, max_args, subst_vars(sv, v->id, ai_id));
                     }
                 }
             }
@@ -755,12 +1743,13 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         if (ma) {
             char *dup = strdup(ma), *tok = strtok(dup, " ");
             while (tok && n < max_args - 1) {
-                out_argv[n++] = subst_vars(tok, v->id, ai_id);
+                push_arg(out_argv, &n, max_args, subst_vars(tok, v->id, ai_id));
                 tok = strtok(NULL, " ");
             }
             free(dup);
         }
     }
+    if (n < max_args) out_argv[n] = NULL;
     if (parent_vj) json_decref(parent_vj);
     json_decref(vj);
     return n;
@@ -893,9 +1882,9 @@ static int cmp_local_mod(const void *a, const void *b) {
     return strcasecmp(((const LocalMod *)a)->name, ((const LocalMod *)b)->name);
 }
 
-static int scan_local_mods(LocalMod *out, int max_out) {
-    mkdir(LX_ROOT "/mods", 0777);
-    DIR *d = opendir(LX_ROOT "/mods");
+static int scan_local_mods(const char *dir, LocalMod *out, int max_out) {
+    mkdir(dir, 0777);
+    DIR *d = opendir(dir);
     if (!d) return 0;
     int n = 0;
     struct dirent *de;
@@ -906,8 +1895,8 @@ static int scan_local_mods(LocalMod *out, int max_out) {
         if (len > 4 && !strcasecmp(fn + len - 4, ".jar")) en = 1;
         else if (len > 13 && !strcasecmp(fn + len - 13, ".jar.disabled")) en = 0;
         if (en < 0) continue;
-        char full[512];
-        snprintf(full, sizeof full, LX_ROOT "/mods/%s", fn);
+        char full[1024];
+        snprintf(full, sizeof full, "%.700s/%.200s", dir, fn);
         struct stat st;
         if (stat(full, &st) != 0 || S_ISDIR(st.st_mode)) continue;
         snprintf(out[n].name, sizeof out[n].name, "%s", fn);
@@ -920,23 +1909,9 @@ static int scan_local_mods(LocalMod *out, int max_out) {
     return n;
 }
 
-static int fetch_modrinth_mods(const char *mc_ver, const char *query, MrMod *out, int max_out, char *err, size_t err_cap) {
-    char ev[128], eq[256], url[1024];
-    url_encode(mc_ver, ev, sizeof ev);
-    if (query && query[0]) {
-        url_encode(query, eq, sizeof eq);
-        snprintf(url, sizeof url,
-                 "https://api.modrinth.com/v2/search?limit=%d&index=downloads"
-                 "&facets=%%5B%%5B%%22project_type%%3Amod%%22%%5D%%2C%%5B%%22categories%%3Afabric%%22%%5D%%2C%%5B%%22versions%%3A%s%%22%%5D%%5D"
-                 "&query=%s", max_out, ev, eq);
-    } else {
-        snprintf(url, sizeof url,
-                 "https://api.modrinth.com/v2/search?limit=%d&index=downloads"
-                 "&facets=%%5B%%5B%%22project_type%%3Amod%%22%%5D%%2C%%5B%%22categories%%3Afabric%%22%%5D%%2C%%5B%%22versions%%3A%s%%22%%5D%%5D",
-                 max_out, ev);
-    }
-
-    render_progress_screen("Modrinth", query && query[0] ? query : "Loading popular Fabric mods...", 0, 0, 0, 0);
+static int modrinth_fetch_search(const char *url, const char *detail, MrMod *out, int max_out,
+                                 char *err, size_t err_cap) {
+    render_progress_screen("Modrinth", detail, 0, 0, 0, 0);
     MemBuf mb = {0};
     if (download_to_mem(url, &mb, NULL) != 0) {
         snprintf(err, err_cap, "Failed to query api.modrinth.com");
@@ -969,52 +1944,190 @@ static int fetch_modrinth_mods(const char *mc_ver, const char *query, MrMod *out
     return count;
 }
 
+static int fetch_modrinth_mods(const char *mc_ver, const char *query, MrMod *out, int max_out, char *err, size_t err_cap) {
+    char ev[128], eq[256], url[1024];
+    url_encode(mc_ver, ev, sizeof ev);
+    if (query && query[0]) {
+        url_encode(query, eq, sizeof eq);
+        snprintf(url, sizeof url,
+                 "https://api.modrinth.com/v2/search?limit=%d&index=downloads"
+                 "&facets=%%5B%%5B%%22project_type%%3Amod%%22%%5D%%2C%%5B%%22categories%%3Afabric%%22%%5D%%2C%%5B%%22versions%%3A%s%%22%%5D%%5D"
+                 "&query=%s", max_out, ev, eq);
+    } else {
+        snprintf(url, sizeof url,
+                 "https://api.modrinth.com/v2/search?limit=%d&index=downloads"
+                 "&facets=%%5B%%5B%%22project_type%%3Amod%%22%%5D%%2C%%5B%%22categories%%3Afabric%%22%%5D%%2C%%5B%%22versions%%3A%s%%22%%5D%%5D",
+                 max_out, ev);
+    }
+    return modrinth_fetch_search(url, query && query[0] ? query : "Loading popular Fabric mods...",
+                                 out, max_out, err, err_cap);
+}
+
+static int fetch_modrinth_shaders(const char *query, MrMod *out, int max_out, char *err, size_t err_cap) {
+    char eq[256], url[1024];
+    int has_q = query && query[0];
+    if (has_q) url_encode(query, eq, sizeof eq);
+    if (has_q) {
+        snprintf(url, sizeof url,
+                 "https://api.modrinth.com/v2/search?limit=%d&index=downloads"
+                 "&facets=%%5B%%5B%%22project_type%%3Ashader%%22%%5D%%2C%%5B%%22categories%%3Airis%%22%%5D%%5D&query=%s",
+                 max_out, eq);
+    } else {
+        snprintf(url, sizeof url,
+                 "https://api.modrinth.com/v2/search?limit=%d&index=downloads"
+                 "&facets=%%5B%%5B%%22project_type%%3Ashader%%22%%5D%%2C%%5B%%22categories%%3Airis%%22%%5D%%5D",
+                 max_out);
+    }
+    int count = modrinth_fetch_search(url, has_q ? query : "Loading popular Iris shaderpacks...",
+                                      out, max_out, err, err_cap);
+    if (count != 0) return count;
+    if (has_q) {
+        snprintf(url, sizeof url,
+                 "https://api.modrinth.com/v2/search?limit=%d&index=downloads"
+                 "&facets=%%5B%%5B%%22project_type%%3Ashader%%22%%5D%%5D&query=%s", max_out, eq);
+    } else {
+        snprintf(url, sizeof url,
+                 "https://api.modrinth.com/v2/search?limit=%d&index=downloads"
+                 "&facets=%%5B%%5B%%22project_type%%3Ashader%%22%%5D%%5D", max_out);
+    }
+    return modrinth_fetch_search(url, has_q ? query : "Loading popular shaderpacks...",
+                                 out, max_out, err, err_cap);
+}
+
 static int gv_matches_prefix(const char *gv, const char *mc_ver) {
     if (!gv || !mc_ver) return 0;
     size_t n = strlen(mc_ver);
     return strncmp(gv, mc_ver, n) == 0 && (gv[n] == 0 || gv[n] == '.');
 }
 
-static int install_modrinth_mod_rec(const char *slug_or_id, const char *mc_ver, int depth,
-                                    char *out_file, size_t file_cap, int *out_deps_installed,
-                                    char *err, size_t err_cap) {
-    char eslug[192], ev[128], url[512];
+typedef struct {
+    char dep_ver_id[64];
+    char mc_ver[64];
+    int result;
+} ModrinthDepVerCache;
+
+static ModrinthDepVerCache modrinth_dep_ver_cache[8];
+static int modrinth_dep_ver_cache_next;
+
+static int modrinth_dep_ver_supports_mc(const char *dep_ver_id, const char *mc_ver) {
+    if (!dep_ver_id || !dep_ver_id[0]) return 1;
+    for (int i = 0; i < 8; i++) {
+        if (modrinth_dep_ver_cache[i].dep_ver_id[0] &&
+            !strcmp(modrinth_dep_ver_cache[i].dep_ver_id, dep_ver_id) &&
+            !strcmp(modrinth_dep_ver_cache[i].mc_ver, mc_ver))
+            return modrinth_dep_ver_cache[i].result;
+    }
+    char evid[192], url[512];
+    url_encode(dep_ver_id, evid, sizeof evid);
+    snprintf(url, sizeof url, "https://api.modrinth.com/v2/version/%s", evid);
+    int result = 1;
+    MemBuf mb = {0};
+    if (download_to_mem(url, &mb, NULL) == 0) {
+        json_error_t jerr;
+        json_t *root = json_loads(mb.data, 0, &jerr);
+        free(mb.data);
+        if (root && json_is_object(root)) {
+            result = 0;
+            json_t *gvs = json_object_get(root, "game_versions");
+            size_t ng = json_array_size(gvs);
+            for (size_t i = 0; i < ng; i++) {
+                const char *gv = json_string_value(json_array_get(gvs, i));
+                if (gv && !strcmp(gv, mc_ver)) { result = 1; break; }
+            }
+        }
+        if (root) json_decref(root);
+    }
+    int slot = modrinth_dep_ver_cache_next;
+    modrinth_dep_ver_cache_next = (modrinth_dep_ver_cache_next + 1) % 8;
+    snprintf(modrinth_dep_ver_cache[slot].dep_ver_id, sizeof modrinth_dep_ver_cache[slot].dep_ver_id,
+             "%s", dep_ver_id);
+    snprintf(modrinth_dep_ver_cache[slot].mc_ver, sizeof modrinth_dep_ver_cache[slot].mc_ver,
+             "%s", mc_ver);
+    modrinth_dep_ver_cache[slot].result = result;
+    return result;
+}
+
+static int modrinth_ver_deps_compat(json_t *ver_obj, const char *mc_ver) {
+    if (!ver_obj || !json_is_object(ver_obj)) return 1;
+    json_t *deps = json_object_get(ver_obj, "dependencies");
+    if (!json_is_array(deps)) return 1;
+    size_t nd = json_array_size(deps);
+    for (size_t i = 0; i < nd; i++) {
+        json_t *d = json_array_get(deps, i);
+        if (!json_is_object(d)) continue;
+        const char *dtype = json_string_value(json_object_get(d, "dependency_type"));
+        const char *dvid = json_string_value(json_object_get(d, "version_id"));
+        if (dtype && !strcmp(dtype, "required") && dvid && dvid[0] &&
+            !modrinth_dep_ver_supports_mc(dvid, mc_ver))
+            return 0;
+    }
+    return 1;
+}
+
+static int install_modrinth_mod_rec(const char *slug_or_id, const char *pinned_ver_id, const char *mc_ver, int depth,
+                                    const char *mods_host, char *out_file, size_t file_cap,
+                                    int *out_deps_installed, char *err, size_t err_cap) {
+    static char visited[32][64];
+    static int n_visited;
+    if (depth == 0) n_visited = 0;
+    for (int i = 0; i < n_visited; i++)
+        if (!strcmp(visited[i], slug_or_id)) return 0;
+    if (n_visited < 32) snprintf(visited[n_visited++], sizeof visited[0], "%.63s", slug_or_id);
+    char eslug[192], ev[128], url[512], evid[192];
     url_encode(slug_or_id, eslug, sizeof eslug);
     url_encode(mc_ver, ev, sizeof ev);
-    snprintf(url, sizeof url,
-             "https://api.modrinth.com/v2/project/%s/version?loaders=%%5B%%22fabric%%22%%5D&game_versions=%%5B%%22%s%%22%%5D",
-             eslug, ev);
     render_progress_screen(depth == 0 ? "Install Mod" : "Install Dependency", slug_or_id, 0, 0, 0, 0);
     MemBuf mb = {0};
     json_error_t jerr;
-    json_t *arr = NULL;
-    if (download_to_mem(url, &mb, NULL) == 0) {
-        arr = json_loads(mb.data, 0, &jerr);
-        free(mb.data);
-    }
-
+    json_t *root_json = NULL;
     json_t *ver_obj = NULL;
-    if (arr && json_is_array(arr) && json_array_size(arr) > 0) {
-        ver_obj = json_array_get(arr, 0);
-    } else {
-        if (arr) { json_decref(arr); arr = NULL; }
-        snprintf(url, sizeof url,
-                 "https://api.modrinth.com/v2/project/%s/version?loaders=%%5B%%22fabric%%22%%5D",
-                 eslug);
-        memset(&mb, 0, sizeof mb);
+
+    if (pinned_ver_id && pinned_ver_id[0]) {
+        url_encode(pinned_ver_id, evid, sizeof evid);
+        snprintf(url, sizeof url, "https://api.modrinth.com/v2/version/%s", evid);
         if (download_to_mem(url, &mb, NULL) == 0) {
-            arr = json_loads(mb.data, 0, &jerr);
+            root_json = json_loads(mb.data, 0, &jerr);
             free(mb.data);
-            if (arr && json_is_array(arr)) {
-                size_t nv = json_array_size(arr);
-                for (size_t i = 0; i < nv && !ver_obj; i++) {
-                    json_t *v = json_array_get(arr, i);
-                    json_t *gvs = json_object_get(v, "game_versions");
-                    size_t ng = json_array_size(gvs);
-                    for (size_t j = 0; j < ng; j++) {
-                        if (gv_matches_prefix(json_string_value(json_array_get(gvs, j)), mc_ver)) {
-                            ver_obj = v;
-                            break;
+            if (root_json && json_is_object(root_json)) ver_obj = root_json;
+        }
+    } else {
+        snprintf(url, sizeof url,
+                 "https://api.modrinth.com/v2/project/%s/version?loaders=%%5B%%22fabric%%22%%5D&game_versions=%%5B%%22%s%%22%%5D",
+                 eslug, ev);
+        if (download_to_mem(url, &mb, NULL) == 0) {
+            root_json = json_loads(mb.data, 0, &jerr);
+            free(mb.data);
+        }
+        if (root_json && json_is_array(root_json) && json_array_size(root_json) > 0) {
+            size_t nv = json_array_size(root_json);
+            for (size_t i = 0; i < nv && i < 10; i++) {
+                json_t *v = json_array_get(root_json, i);
+                if (v && modrinth_ver_deps_compat(v, mc_ver)) {
+                    ver_obj = v;
+                    break;
+                }
+            }
+            if (!ver_obj) ver_obj = json_array_get(root_json, 0);
+        } else {
+            if (root_json) { json_decref(root_json); root_json = NULL; }
+            memset(&mb, 0, sizeof mb);
+            snprintf(url, sizeof url,
+                     "https://api.modrinth.com/v2/project/%s/version?loaders=%%5B%%22fabric%%22%%5D",
+                     eslug);
+            if (download_to_mem(url, &mb, NULL) == 0) {
+                root_json = json_loads(mb.data, 0, &jerr);
+                free(mb.data);
+                if (root_json && json_is_array(root_json)) {
+                    size_t nv = json_array_size(root_json);
+                    for (size_t i = 0; i < nv && !ver_obj; i++) {
+                        json_t *v = json_array_get(root_json, i);
+                        json_t *gvs = json_object_get(v, "game_versions");
+                        size_t ng = json_array_size(gvs);
+                        for (size_t j = 0; j < ng; j++) {
+                            if (gv_matches_prefix(json_string_value(json_array_get(gvs, j)), mc_ver)) {
+                                ver_obj = v;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1023,7 +2136,7 @@ static int install_modrinth_mod_rec(const char *slug_or_id, const char *mc_ver, 
     }
 
     if (!ver_obj) {
-        if (arr) json_decref(arr);
+        if (root_json) json_decref(root_json);
         snprintf(err, err_cap, "No Fabric build of %s for %s", slug_or_id, mc_ver);
         return -1;
     }
@@ -1039,23 +2152,23 @@ static int install_modrinth_mod_rec(const char *slug_or_id, const char *mc_ver, 
     const char *fname = chosen ? json_string_value(json_object_get(chosen, "filename")) : NULL;
     const char *furl = chosen ? json_string_value(json_object_get(chosen, "url")) : NULL;
     if (!fname || !furl || !fname[0] || !furl[0]) {
-        json_decref(arr);
+        if (root_json) json_decref(root_json);
         snprintf(err, err_cap, "Missing mod file URL");
         return -1;
     }
 
     if (out_file && file_cap > 0) snprintf(out_file, file_cap, "%s", fname);
-    char fname_copy[160], furl_copy[512], dst[512];
-    snprintf(fname_copy, sizeof fname_copy, "%s", fname);
-    snprintf(furl_copy, sizeof furl_copy, "%s", furl);
-    snprintf(dst, sizeof dst, LX_ROOT "/mods/%s", fname_copy);
+    char fname_copy[160], furl_copy[512], dst[1024];
+    snprintf(fname_copy, sizeof fname_copy, "%.159s", fname);
+    snprintf(furl_copy, sizeof furl_copy, "%.511s", furl);
+    snprintf(dst, sizeof dst, "%.700s/%.200s", mods_host, fname_copy);
 
     int downloaded = 0;
     if (!file_exists_nonempty(dst, 0)) {
         int rc = download_file(furl_copy, dst, depth == 0 ? "Downloading Mod" : "Downloading Dependency",
                                fname_copy, 1, 1);
         if (rc != 0) {
-            json_decref(arr);
+            if (root_json) json_decref(root_json);
             snprintf(err, err_cap, rc == -2 ? "Cancelled" : "Download failed");
             return -1;
         }
@@ -1065,6 +2178,20 @@ static int install_modrinth_mod_rec(const char *slug_or_id, const char *mc_ver, 
     }
     if (depth > 0 && downloaded && out_deps_installed) (*out_deps_installed)++;
 
+    json_t *meta = load_mods_meta(mods_host);
+    const char *old_name = json_string_value(json_object_get(meta, slug_or_id));
+    if (old_name && old_name[0] && strcmp(old_name, fname_copy) != 0) {
+        char old_path[1024], old_dis[1100];
+        snprintf(old_path, sizeof old_path, "%.700s/%.200s", mods_host, old_name);
+        snprintf(old_dis, sizeof old_dis, "%.1024s.disabled", old_path);
+        unlink(old_path);
+        unlink(old_dis);
+        lx_logf("launcher: removed old mod file %s\n", old_name);
+    }
+    json_object_set_new(meta, slug_or_id, json_string(fname_copy));
+    save_mods_meta(mods_host, meta);
+    json_decref(meta);
+
     if (depth < 2) {
         json_t *deps = json_object_get(ver_obj, "dependencies");
         size_t nd = json_array_size(deps);
@@ -1072,9 +2199,10 @@ static int install_modrinth_mod_rec(const char *slug_or_id, const char *mc_ver, 
             json_t *d = json_array_get(deps, i);
             const char *dtype = json_string_value(json_object_get(d, "dependency_type"));
             const char *dpid = json_string_value(json_object_get(d, "project_id"));
+            const char *dvid = json_string_value(json_object_get(d, "version_id"));
             if (dtype && !strcmp(dtype, "required") && dpid && dpid[0]) {
                 char derr[128] = "";
-                if (install_modrinth_mod_rec(dpid, mc_ver, depth + 1, NULL, 0,
+                if (install_modrinth_mod_rec(dpid, dvid, mc_ver, depth + 1, mods_host, NULL, 0,
                                              out_deps_installed, derr, sizeof derr) != 0) {
                     lx_logf("launcher: dep %s failed: %s\n", dpid, derr);
                 }
@@ -1082,36 +2210,333 @@ static int install_modrinth_mod_rec(const char *slug_or_id, const char *mc_ver, 
         }
     }
 
+    if (root_json) json_decref(root_json);
+    return 0;
+}
+
+static int install_modrinth_shader(const char *slug, char *out_file, size_t file_cap, char *err, size_t err_cap) {
+    char eslug[192], url[512];
+    url_encode(slug, eslug, sizeof eslug);
+    snprintf(url, sizeof url, "https://api.modrinth.com/v2/project/%s/version", eslug);
+    render_progress_screen("Install Shader", slug, 0, 0, 0, 0);
+    MemBuf mb = {0};
+    if (download_to_mem(url, &mb, NULL) != 0) {
+        snprintf(err, err_cap, "Failed to query shader versions");
+        return -1;
+    }
+    json_error_t jerr;
+    json_t *arr = json_loads(mb.data, 0, &jerr);
+    free(mb.data);
+    json_t *ver_obj = NULL;
+    if (arr && json_is_array(arr) && json_array_size(arr) > 0) ver_obj = json_array_get(arr, 0);
+    if (!ver_obj) {
+        if (arr) json_decref(arr);
+        snprintf(err, err_cap, "No downloadable shaderpack found");
+        return -1;
+    }
+    json_t *files = json_object_get(ver_obj, "files");
+    json_t *chosen = NULL;
+    size_t nf = json_array_size(files);
+    for (size_t i = 0; i < nf; i++) {
+        json_t *f = json_array_get(files, i);
+        if (json_is_true(json_object_get(f, "primary"))) { chosen = f; break; }
+    }
+    if (!chosen && nf > 0) chosen = json_array_get(files, 0);
+    const char *fname = chosen ? json_string_value(json_object_get(chosen, "filename")) : NULL;
+    const char *furl = chosen ? json_string_value(json_object_get(chosen, "url")) : NULL;
+    if (!fname || !furl || !fname[0] || !furl[0]) {
+        json_decref(arr);
+        snprintf(err, err_cap, "Missing shaderpack file URL");
+        return -1;
+    }
+    char fname_copy[160], furl_copy[512], dst[1024];
+    snprintf(fname_copy, sizeof fname_copy, "%.159s", fname);
+    snprintf(furl_copy, sizeof furl_copy, "%.511s", furl);
+    snprintf(dst, sizeof dst, LX_ROOT "/shaderpacks/%.200s", fname_copy);
+    mkdir(LX_ROOT "/shaderpacks", 0777);
+    if (!file_exists_nonempty(dst, 0)) {
+        int rc = download_file(furl_copy, dst, "Downloading Shaderpack", fname_copy, 1, 1);
+        if (rc != 0) {
+            json_decref(arr);
+            snprintf(err, err_cap, rc == -2 ? "Cancelled" : "Download failed");
+            return -1;
+        }
+    }
+    if (out_file && file_cap > 0) snprintf(out_file, file_cap, "%s", fname_copy);
+    json_t *meta = load_shaders_meta();
+    const char *old_name = json_string_value(json_object_get(meta, slug));
+    if (old_name && old_name[0] && strcmp(old_name, fname_copy) != 0) {
+        char old_path[1024];
+        snprintf(old_path, sizeof old_path, LX_ROOT "/shaderpacks/%.200s", old_name);
+        unlink(old_path);
+    }
+    json_object_set_new(meta, slug, json_string(fname_copy));
+    save_shaders_meta(meta);
+    json_decref(meta);
+    lx_logf("launcher: installed shaderpack %s (%s)\n", fname_copy, slug);
+    lx_log_flush();
     json_decref(arr);
     return 0;
 }
 
+static void iris_cfg_append(char *out, size_t cap, size_t *len, const char *s) {
+    size_t l = strlen(s);
+    if (*len >= cap - 1) return;
+    if (*len + l > cap - 1) l = cap - 1 - *len;
+    memcpy(out + *len, s, l);
+    *len += l;
+    out[*len] = 0;
+}
+
+static void iris_properties_update(const char *shaderpack, int force_max_shadow) {
+    const char *path = LX_ROOT "/config/iris.properties";
+    mkdirs_parent(path);
+    char old[16384];
+    size_t oldlen = 0;
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        oldlen = fread(old, 1, sizeof old - 1, f);
+        fclose(f);
+    }
+    old[oldlen] = 0;
+    char out[20480];
+    size_t olen = 0;
+    out[0] = 0;
+    int seen_sp = 0, seen_ms = 0;
+    if (oldlen == 0) {
+        iris_cfg_append(out, sizeof out, &olen, "enableShaders=true\n");
+        iris_cfg_append(out, sizeof out, &olen, "maxShadowRenderDistance=4\n");
+        if (shaderpack && shaderpack[0]) {
+            char line[256];
+            snprintf(line, sizeof line, "shaderPack=%.200s\n", shaderpack);
+            iris_cfg_append(out, sizeof out, &olen, line);
+        }
+    } else {
+        const char *p = old;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            size_t l = nl ? (size_t)(nl - p) : strlen(p);
+            if (l > 0 && p[l - 1] == '\r') l--;
+            if (l > 511) l = 511;
+            char line[512];
+            memcpy(line, p, l);
+            line[l] = 0;
+            if (!strncmp(line, "shaderPack=", 11)) {
+                seen_sp = 1;
+                const char *val = line + 11;
+                if (shaderpack && shaderpack[0] && !val[0]) {
+                    char nl2[256];
+                    snprintf(nl2, sizeof nl2, "shaderPack=%.200s\n", shaderpack);
+                    iris_cfg_append(out, sizeof out, &olen, nl2);
+                } else {
+                    iris_cfg_append(out, sizeof out, &olen, line);
+                    iris_cfg_append(out, sizeof out, &olen, "\n");
+                }
+            } else if (!strncmp(line, "maxShadowRenderDistance=", 24)) {
+                seen_ms = 1;
+                if (force_max_shadow) iris_cfg_append(out, sizeof out, &olen, "maxShadowRenderDistance=4\n");
+                else {
+                    iris_cfg_append(out, sizeof out, &olen, line);
+                    iris_cfg_append(out, sizeof out, &olen, "\n");
+                }
+            } else {
+                iris_cfg_append(out, sizeof out, &olen, line);
+                iris_cfg_append(out, sizeof out, &olen, "\n");
+            }
+            p = nl ? nl + 1 : p + strlen(p);
+        }
+        if (!seen_sp && shaderpack && shaderpack[0]) {
+            char line[256];
+            snprintf(line, sizeof line, "shaderPack=%.200s\n", shaderpack);
+            iris_cfg_append(out, sizeof out, &olen, line);
+        }
+        if (force_max_shadow && !seen_ms)
+            iris_cfg_append(out, sizeof out, &olen, "maxShadowRenderDistance=4\n");
+    }
+    f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(out, 1, olen, f);
+    fclose(f);
+}
+
+static int scan_shaderpacks(char (*names)[160], int max_names) {
+    mkdir(LX_ROOT "/shaderpacks", 0777);
+    DIR *d = opendir(LX_ROOT "/shaderpacks");
+    if (!d) return 0;
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n < max_names) {
+        size_t len = strlen(de->d_name);
+        if (len < 5 || strcasecmp(de->d_name + len - 4, ".zip")) continue;
+        char full[1024];
+        snprintf(full, sizeof full, LX_ROOT "/shaderpacks/%.200s", de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0 || S_ISDIR(st.st_mode) || st.st_size <= 0) continue;
+        snprintf(names[n], 160, "%.159s", de->d_name);
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+static int shader_installed(const char *slug, json_t *smeta, char (*shader_files)[160], int n_shaders) {
+    const char *mapped = smeta ? json_string_value(json_object_get(smeta, slug)) : NULL;
+    if (mapped && mapped[0]) {
+        for (int i = 0; i < n_shaders; i++)
+            if (!strcasecmp(shader_files[i], mapped)) return 1;
+    }
+    for (int i = 0; i < n_shaders; i++)
+        if (substr_ci(shader_files[i], slug)) return 1;
+    return 0;
+}
+
+static void ensure_sodium_options(void) {
+    const char *path = LX_ROOT "/config/sodium-options.json";
+    if (access(path, F_OK) == 0) return;
+    mkdirs_parent(path);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    static const char tuned[] =
+        "{\n"
+        "  \"performance\": {\n"
+        "    \"chunk_builder_threads\": 2,\n"
+        "    \"animate_only_visible_textures\": true,\n"
+        "    \"use_entity_culling\": true,\n"
+        "    \"use_fog_occlusion\": true,\n"
+        "    \"use_block_face_culling\": true,\n"
+        "    \"use_no_error_g_l_context\": true\n"
+        "  },\n"
+        "  \"advanced\": {\n"
+        "    \"enable_memory_tracing\": false,\n"
+        "    \"use_advanced_staging_buffers\": true,\n"
+        "    \"cpu_render_ahead_limit\": 2\n"
+        "  }\n"
+        "}\n";
+    fwrite(tuned, 1, sizeof tuned - 1, f);
+    fclose(f);
+}
+
+static int install_perf_pack(const char *mc_ver, const char *mods_host) {
+    static const char *const slugs[6] = {
+        "sodium", "lithium", "ferrite-core", "entityculling", "immediatelyfast", "modernfix"
+    };
+    int ok = 0;
+    for (int i = 0; i < 6; i++) {
+        char fname[160] = "", err[128] = "";
+        if (install_modrinth_mod_rec(slugs[i], NULL, mc_ver, 0, mods_host, fname, sizeof fname,
+                                     NULL, err, sizeof err) == 0) ok++;
+        else lx_logf("launcher: perf pack %s failed: %s\n", slugs[i], err);
+    }
+    ensure_sodium_options();
+    return ok;
+}
+
 static void open_mod_manager(const char *selected_ver_id) {
     char mc_ver[64] = "26.1";
-    if (selected_ver_id && selected_ver_id[0]) {
-        const char *s = !strncmp(selected_ver_id, "fabric-", 7) ? selected_ver_id + 7 : selected_ver_id;
-        snprintf(mc_ver, sizeof mc_ver, "%s", s);
-    }
+    if (selected_ver_id && selected_ver_id[0]) get_mc_ver_from_id(selected_ver_id, mc_ver, sizeof mc_ver);
+    char active_host[600], active_linux[128], write_host[600], write_linux[128];
+    resolve_mods_dir(selected_ver_id, 0, active_host, sizeof active_host, active_linux, sizeof active_linux);
+    resolve_mods_dir(selected_ver_id, 1, write_host, sizeof write_host, write_linux, sizeof write_linux);
 
     LocalMod *lmods = calloc(256, sizeof *lmods);
     MrMod *mmods = calloc(30, sizeof *mmods);
-    if (!lmods || !mmods) { free(lmods); free(mmods); return; }
+    MrMod *smods = calloc(30, sizeof *smods);
+    char (*shader_files)[160] = calloc(64, 160);
+    if (!lmods || !mmods || !smods || !shader_files) {
+        free(lmods); free(mmods); free(smods); free(shader_files);
+        return;
+    }
 
-    int n_local = scan_local_mods(lmods, 256);
-    int n_mr = 0, mr_loaded = 0;
-    int tab = 0; // 0 = Installed, 1 = Modrinth
-    int sel[2] = { 0, 0 }, scroll[2] = { 0, 0 };
+    int n_local = scan_local_mods(active_host, lmods, 256);
+    json_t *meta = load_mods_meta(active_host);
+    json_t *smeta = load_shaders_meta();
+    int n_shaders = scan_shaderpacks(shader_files, 64);
+    int n_mr = 0, mr_loaded = 0, n_sr = 0, sr_loaded = 0;
+    int tab = 0; // 0 = Installed Mods, 1 = Modrinth Mods, 2 = Modrinth Shaders
+    int sel[3] = { 0, 0, 0 }, scroll[3] = { 0, 0, 0 };
     char search_q[64] = "";
     char msg[256];
-    snprintf(msg, sizeof msg, "Mod Manager for MC %s. [L/R] Switch tab, [B] Back.", mc_ver);
+    snprintf(msg, sizeof msg, "Mod Manager for MC %s. Tap tabs/buttons or drag to scroll.", mc_ver);
 
+    TouchState ts = {0};
+    int dirty = 1, confirm_del = -1, drag_accum = 0;
+    unsigned hold_tick = 0;
     while (appletMainLoop()) {
         padUpdate(&pad);
-        u64 down = padGetButtonsDown(&pad);
-        if (down & (HidNpadButton_B | HidNpadButton_Minus)) break;
+        u64 down = padGetButtonsDown(&pad), held = padGetButtons(&pad);
+        poll_touch(&ts);
+        if (ts.changed || down) dirty = 1;
+        if ((down & (HidNpadButton_B | HidNpadButton_Minus)) || touch_tapped(&ts, 1116, 15, 136, 36)) break;
+        int other_down = down && (down & ~HidNpadButton_X) != 0;
 
+        int do_up = (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
+        int do_dn = (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
+        u64 nav = HidNpadButton_Up | HidNpadButton_StickLUp | HidNpadButton_Down | HidNpadButton_StickLDown;
+        if (!do_up && !do_dn && (held & nav)) {
+            if (++hold_tick > 14 && (hold_tick % 3 == 0)) {
+                do_up = (held & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
+                do_dn = (held & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
+            }
+        } else if (!(held & nav)) hold_tick = 0;
+        if (do_up || do_dn) dirty = 1;
+        if (!dirty) { svcSleepThread(16000000ll); continue; }
+
+        const int rows = 10, row_h = 48, row_h_tile = 42;
+        int cur_n_pre = tab == 0 ? n_local : tab == 1 ? n_mr : n_sr;
+        int taps_row = -1, taps_ry = 0;
+        if (ts.tapped) {
+            int tx = ts.tap_x, ty = ts.tap_y;
+            if (tx >= 40 && tx < 1224 && ty >= 140 && ty < 620) {
+                int r = (ty - 140) / row_h;
+                int ry = 140 + r * row_h;
+                int idx = scroll[tab] + r;
+                if (r >= 0 && r < rows && ty <= ry + row_h_tile && idx >= 0 && idx < cur_n_pre) {
+                    taps_row = idx;
+                    taps_ry = ry;
+                }
+            }
+        }
+        int delete_hit = -1;
+        if (tab == 0 && taps_row >= 0 && touch_tapped(&ts, 1112, taps_ry + 7, 96, 28)) delete_hit = taps_row;
+        if (confirm_del >= 0 && (other_down || do_up || do_dn || (ts.tapped && delete_hit != confirm_del)))
+            confirm_del = -1;
+
+        if (ts.tapped) {
+            int ty = ts.tap_y;
+            if (ty >= 78 && ty <= 116) {
+                int nt = -1;
+                for (int t = 0; t < 3; t++) {
+                    int bx = 28 + t * (210 + 10);
+                    if (touch_tapped(&ts, bx, 78, 210, 38)) nt = t;
+                }
+                if (nt >= 0 && nt != tab) {
+                    tab = nt;
+                    confirm_del = -1;
+                    if (tab == 1 && !mr_loaded) {
+                        char err[256] = "";
+                        int cnt = fetch_modrinth_mods(mc_ver, search_q, mmods, 30, err, sizeof err);
+                        if (cnt >= 0) {
+                            n_mr = cnt; mr_loaded = 1; sel[1] = 0; scroll[1] = 0;
+                            snprintf(msg, sizeof msg, "Found %d Fabric mods on Modrinth for %s.", n_mr, mc_ver);
+                        } else {
+                            snprintf(msg, sizeof msg, "Modrinth error: %s", err);
+                        }
+                    } else if (tab == 2 && !sr_loaded) {
+                        char err[256] = "";
+                        int cnt = fetch_modrinth_shaders(search_q, smods, 30, err, sizeof err);
+                        if (cnt >= 0) {
+                            n_sr = cnt; sr_loaded = 1; sel[2] = 0; scroll[2] = 0;
+                            snprintf(msg, sizeof msg, "Found %d shaderpacks on Modrinth.", n_sr);
+                        } else {
+                            snprintf(msg, sizeof msg, "Shader search error: %s", err);
+                        }
+                    }
+                }
+            }
+        }
         if (down & (HidNpadButton_L | HidNpadButton_R)) {
-            tab ^= 1;
+            tab = (tab + ((down & HidNpadButton_R) ? 1 : 2)) % 3;
+            confirm_del = -1;
             if (tab == 1 && !mr_loaded) {
                 char err[256] = "";
                 int cnt = fetch_modrinth_mods(mc_ver, search_q, mmods, 30, err, sizeof err);
@@ -1121,57 +2546,137 @@ static void open_mod_manager(const char *selected_ver_id) {
                 } else {
                     snprintf(msg, sizeof msg, "Modrinth error: %s", err);
                 }
+            } else if (tab == 2 && !sr_loaded) {
+                char err[256] = "";
+                int cnt = fetch_modrinth_shaders(search_q, smods, 30, err, sizeof err);
+                if (cnt >= 0) {
+                    n_sr = cnt; sr_loaded = 1; sel[2] = 0; scroll[2] = 0;
+                    snprintf(msg, sizeof msg, "Found %d shaderpacks on Modrinth.", n_sr);
+                } else {
+                    snprintf(msg, sizeof msg, "Shader search error: %s", err);
+                }
             }
         }
 
-        int cur_n = (tab == 0) ? n_local : n_mr;
-        if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
-            if (sel[tab] + 1 < cur_n) sel[tab]++;
+        int cur_n = tab == 0 ? n_local : tab == 1 ? n_mr : n_sr;
+        if (do_dn && sel[tab] + 1 < cur_n) sel[tab]++;
+        if (do_up && sel[tab] > 0) sel[tab]--;
+        if (down & HidNpadButton_ZL) {
+            sel[tab] -= 10; if (sel[tab] < 0) sel[tab] = 0;
         }
-        if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
-            if (sel[tab] > 0) sel[tab]--;
+        if (down & HidNpadButton_ZR) {
+            sel[tab] += 10;
+            if (sel[tab] >= cur_n) sel[tab] = cur_n > 0 ? cur_n - 1 : 0;
+        }
+
+        int max_scroll = cur_n > rows ? cur_n - rows : 0;
+        if (!ts.active) drag_accum = 0;
+        if (ts.active && ts.dragging && pt_in(ts.down_x, ts.down_y, 28, 128, 1224, 522)) {
+            drag_accum += ts.drag_dy;
+            while (drag_accum <= -row_h) {
+                drag_accum += row_h;
+                if (scroll[tab] < max_scroll) scroll[tab]++;
+            }
+            while (drag_accum >= row_h) {
+                drag_accum -= row_h;
+                if (scroll[tab] > 0) scroll[tab]--;
+            }
+            if (scroll[tab] < 0) scroll[tab] = 0;
+            if (scroll[tab] > max_scroll) scroll[tab] = max_scroll;
+            if (cur_n > 0) {
+                if (sel[tab] < scroll[tab]) sel[tab] = scroll[tab];
+                if (sel[tab] >= scroll[tab] + rows) sel[tab] = scroll[tab] + rows - 1;
+                if (sel[tab] >= cur_n) sel[tab] = cur_n - 1;
+            }
+            dirty = 1;
+        }
+
+        int req_perf = 0, req_search_kbd = 0, req_iris = 0;
+        int req_toggle = -1, req_delete = -1, req_install_mod = -1, req_install_shader = -1;
+
+        if (ts.tapped) {
+            if (tab == 0 && touch_tapped(&ts, 1112, 78, 140, 38)) req_perf = 1;
+            else if (tab == 1) {
+                if (touch_tapped(&ts, 970, 78, 112, 38)) req_search_kbd = 1;
+                else if (touch_tapped(&ts, 1092, 78, 160, 38)) req_perf = 1;
+            } else if (tab == 2) {
+                if (touch_tapped(&ts, 970, 78, 112, 38)) req_search_kbd = 1;
+                else if (touch_tapped(&ts, 1092, 78, 160, 38)) req_iris = 1;
+            }
+            if (taps_row >= 0) {
+                if (tab == 0) {
+                    if (touch_tapped(&ts, 968, taps_ry + 7, 110, 28)) {
+                        sel[0] = taps_row;
+                        req_toggle = taps_row;
+                    } else if (touch_tapped(&ts, 1112, taps_ry + 7, 96, 28)) {
+                        sel[0] = taps_row;
+                        if (confirm_del == taps_row) {
+                            req_delete = taps_row;
+                            confirm_del = -1;
+                        } else {
+                            confirm_del = taps_row;
+                            snprintf(msg, sizeof msg, "Press Delete again to confirm %s (tap elsewhere cancels)", lmods[taps_row].name);
+                        }
+                    } else if (taps_row == sel[0]) {
+                        req_toggle = taps_row;
+                    } else {
+                        sel[0] = taps_row;
+                    }
+                } else if (tab == 1) {
+                    if (touch_tapped(&ts, 1112, taps_ry + 7, 96, 28)) {
+                        sel[1] = taps_row;
+                        req_install_mod = taps_row;
+                    } else if (taps_row == sel[1]) {
+                        req_install_mod = taps_row;
+                    } else {
+                        sel[1] = taps_row;
+                    }
+                } else {
+                    if (touch_tapped(&ts, 1112, taps_ry + 7, 96, 28)) {
+                        sel[2] = taps_row;
+                        req_install_shader = taps_row;
+                    } else if (taps_row == sel[2]) {
+                        req_install_shader = taps_row;
+                    } else {
+                        sel[2] = taps_row;
+                    }
+                }
+            }
         }
 
         if (tab == 0 && cur_n > 0) {
-            LocalMod *lm = &lmods[sel[0]];
-            if (down & HidNpadButton_A) {
-                char src[512], dst[512];
-                snprintf(src, sizeof src, LX_ROOT "/mods/%s", lm->name);
-                if (lm->enabled) {
-                    snprintf(dst, sizeof dst, LX_ROOT "/mods/%s.disabled", lm->name);
+            if (down & (HidNpadButton_A | HidNpadButton_StickR)) req_toggle = sel[0];
+            else if ((down & HidNpadButton_X) && !other_down) {
+                if (confirm_del == sel[0]) {
+                    req_delete = sel[0];
+                    confirm_del = -1;
                 } else {
-                    size_t len = strlen(lm->name);
-                    char base[160];
-                    snprintf(base, sizeof base, "%s", lm->name);
-                    if (len > 9) base[len - 9] = 0;
-                    snprintf(dst, sizeof dst, LX_ROOT "/mods/%s", base);
-                }
-                if (rename(src, dst) == 0) {
-                    snprintf(msg, sizeof msg, "%s: %s", lm->enabled ? "Disabled" : "Enabled", lm->name);
-                    n_local = scan_local_mods(lmods, 256);
-                    if (sel[0] >= n_local && n_local > 0) sel[0] = n_local - 1;
-                }
-            } else if (down & HidNpadButton_X) {
-                char path[512];
-                snprintf(path, sizeof path, LX_ROOT "/mods/%s", lm->name);
-                if (unlink(path) == 0) {
-                    snprintf(msg, sizeof msg, "Deleted: %s", lm->name);
-                    n_local = scan_local_mods(lmods, 256);
-                    if (sel[0] >= n_local && n_local > 0) sel[0] = n_local - 1;
-                    if (n_local == 0) sel[0] = 0;
+                    confirm_del = sel[0];
+                    snprintf(msg, sizeof msg, "Press [X] again to delete %s (other button cancels)", lmods[sel[0]].name);
                 }
             }
         } else if (tab == 1) {
-            if (down & HidNpadButton_Y) {
-                SwkbdConfig kbd;
-                char out[64] = "";
-                if (R_SUCCEEDED(swkbdCreate(&kbd, 0))) {
-                    swkbdConfigMakePresetDefault(&kbd);
-                    swkbdConfigSetInitialText(&kbd, search_q);
-                    swkbdConfigSetGuideText(&kbd, "Search Modrinth (empty = popular)");
-                    if (R_SUCCEEDED(swkbdShow(&kbd, out, sizeof out))) {
-                        snprintf(search_q, sizeof search_q, "%s", out);
-                        char err[256] = "";
+            if (down & HidNpadButton_Y) req_search_kbd = 1;
+            else if ((down & HidNpadButton_A) && n_mr > 0) req_install_mod = sel[1];
+        } else if (tab == 2) {
+            if (down & HidNpadButton_Y) req_search_kbd = 1;
+            else if ((down & HidNpadButton_A) && n_sr > 0) req_install_shader = sel[2];
+            else if ((down & HidNpadButton_X) && !other_down) req_iris = 1;
+        }
+        if (down & HidNpadButton_Plus) req_perf = 1;
+
+        if (req_search_kbd && (tab == 1 || tab == 2)) {
+            SwkbdConfig kbd;
+            char out[64] = "";
+            if (R_SUCCEEDED(swkbdCreate(&kbd, 0))) {
+                swkbdConfigMakePresetDefault(&kbd);
+                swkbdConfigSetInitialText(&kbd, search_q);
+                swkbdConfigSetGuideText(&kbd, tab == 1 ? "Search Modrinth (empty = popular)"
+                                                       : "Search Modrinth shaderpacks (empty = popular)");
+                if (R_SUCCEEDED(swkbdShow(&kbd, out, sizeof out))) {
+                    snprintf(search_q, sizeof search_q, "%.63s", out);
+                    char err[256] = "";
+                    if (tab == 1) {
                         int cnt = fetch_modrinth_mods(mc_ver, search_q, mmods, 30, err, sizeof err);
                         if (cnt >= 0) {
                             n_mr = cnt; mr_loaded = 1; sel[1] = 0; scroll[1] = 0;
@@ -1179,109 +2684,262 @@ static void open_mod_manager(const char *selected_ver_id) {
                         } else {
                             snprintf(msg, sizeof msg, "Modrinth error: %s", err);
                         }
+                    } else {
+                        int cnt = fetch_modrinth_shaders(search_q, smods, 30, err, sizeof err);
+                        if (cnt >= 0) {
+                            n_sr = cnt; sr_loaded = 1; sel[2] = 0; scroll[2] = 0;
+                            snprintf(msg, sizeof msg, "Modrinth shaders (%s): %d results.", search_q[0] ? search_q : "popular", n_sr);
+                        } else {
+                            snprintf(msg, sizeof msg, "Shader error: %s", err);
+                        }
                     }
-                    swkbdClose(&kbd);
                 }
-            } else if ((down & HidNpadButton_A) && n_mr > 0) {
-                MrMod *mm = &mmods[sel[1]];
-                char fname[160] = "", err[256] = "";
-                int deps = 0;
-                if (install_modrinth_mod_rec(mm->slug, mc_ver, 0, fname, sizeof fname, &deps, err, sizeof err) == 0) {
-                    n_local = scan_local_mods(lmods, 256);
-                    if (deps > 0) snprintf(msg, sizeof msg, "Installed: %s (+%d deps)", fname, deps);
-                    else snprintf(msg, sizeof msg, "Installed: %s", fname);
-                } else {
-                    snprintf(msg, sizeof msg, "Install error: %s", err);
-                }
+                swkbdClose(&kbd);
             }
         }
 
-        const int rows = 11;
-        cur_n = (tab == 0) ? n_local : n_mr;
-        if (sel[tab] < scroll[tab]) scroll[tab] = sel[tab];
-        if (sel[tab] >= scroll[tab] + rows) scroll[tab] = sel[tab] - rows + 1;
-
-        SDL_SetRenderDrawColor(sdl_ren, 15, 18, 25, 255);
-        SDL_RenderClear(sdl_ren);
-        SDL_Color white = { 242, 246, 252, 255 };
-        SDL_Color green = { 74, 222, 128, 255 };
-        SDL_Color muted = { 148, 163, 184, 255 };
-        SDL_Color amber = { 251, 191, 36, 255 };
-
-        draw_rect(0, 0, 1280, 74, 22, 27, 38, 255);
-        draw_text(f_big, "MOD MANAGER", 36, 20, green);
-        char hdr[96];
-        snprintf(hdr, sizeof hdr, "Target MC: %s   |   Installed: %d", mc_ver, n_local);
-        draw_text(f_med, hdr, 300, 24, white);
-
-        const char *tabs[2] = { "Installed Mods (/mc/mods)", "Browse Modrinth (Fabric)" };
-        for (int t = 0; t < 2; t++) {
-            int tx = 36 + t * 320;
-            draw_rect(tx, 90, 304, 36, t == tab ? 38 : 26, t == tab ? 88 : 31, t == tab ? 60 : 42, 255);
-            draw_outline(tx, 90, 304, 36, t == tab ? 74 : 52, t == tab ? 222 : 62, t == tab ? 128 : 80, 255);
-            draw_text(f_sm, tabs[t], tx + 16, 99, t == tab ? white : muted);
-        }
-        if (tab == 1 && search_q[0]) {
-            char sq[96]; snprintf(sq, sizeof sq, "Query: \"%s\"", search_q);
-            draw_text(f_sm, sq, 700, 99, amber);
-        }
-
-        draw_rect(36, 138, 1208, 496, 22, 26, 36, 255);
-        draw_outline(36, 138, 1208, 496, 46, 56, 74, 255);
-
-        if (tab == 0) {
-            if (n_local == 0) draw_text(f_med, "No mods in sdmc:/mc/mods. Press [R] to browse Modrinth.", 62, 168, muted);
-            for (int r = 0; r < rows && scroll[0] + r < n_local; r++) {
-                LocalMod *lm = &lmods[scroll[0] + r];
-                int ry = 148 + r * 43;
-                int is_sel = (scroll[0] + r == sel[0]);
-                if (is_sel) {
-                    draw_rect(46, ry, 1188, 38, 36, 62, 50, 255);
-                    draw_outline(46, ry, 1188, 38, 74, 222, 128, 255);
-                }
-                draw_text(f_med, lm->name, 62, ry + 7, is_sel ? white : muted);
-                char sz[32]; snprintf(sz, sizeof sz, "%.2f MB", (double)lm->size / (1024.0 * 1024.0));
-                draw_text(f_sm, sz, 900, ry + 10, muted);
-                draw_text(f_sm, lm->enabled ? "ENABLED" : "DISABLED", 1080, ry + 10, lm->enabled ? green : amber);
+        if (req_toggle >= 0 && req_toggle < n_local) {
+            LocalMod *lm = &lmods[req_toggle];
+            char src[1024], dst[1100];
+            snprintf(src, sizeof src, "%.700s/%.200s", active_host, lm->name);
+            if (lm->enabled) {
+                snprintf(dst, sizeof dst, "%.1024s.disabled", src);
+            } else {
+                size_t len = strlen(lm->name);
+                char base[160];
+                snprintf(base, sizeof base, "%.159s", lm->name);
+                if (len > 9) base[len - 9] = 0;
+                snprintf(dst, sizeof dst, "%.700s/%.200s", active_host, base);
             }
+            if (rename(src, dst) == 0) {
+                snprintf(msg, sizeof msg, "%s: %s", lm->enabled ? "Disabled" : "Enabled", lm->name);
+                n_local = scan_local_mods(active_host, lmods, 256);
+                if (sel[0] >= n_local && n_local > 0) sel[0] = n_local - 1;
+                if (n_local == 0) sel[0] = 0;
+            }
+        }
+
+        if (req_delete >= 0 && req_delete < n_local) {
+            char dname[160];
+            snprintf(dname, sizeof dname, "%.159s", lmods[req_delete].name);
+            char path[1024];
+            snprintf(path, sizeof path, "%.700s/%.200s", active_host, dname);
+            if (unlink(path) == 0) {
+                mods_meta_remove_file(active_host, dname);
+                snprintf(msg, sizeof msg, "Deleted: %s", dname);
+                n_local = scan_local_mods(active_host, lmods, 256);
+                if (meta) json_decref(meta);
+                meta = load_mods_meta(active_host);
+                if (sel[0] >= n_local && n_local > 0) sel[0] = n_local - 1;
+                if (n_local == 0) sel[0] = 0;
+            }
+            confirm_del = -1;
+        }
+
+        if (req_install_mod >= 0 && req_install_mod < n_mr) {
+            char fname[160] = "", err[256] = "";
+            int deps = 0;
+            if (install_modrinth_mod_rec(mmods[req_install_mod].slug, NULL, mc_ver, 0, write_host, fname, sizeof fname,
+                                         &deps, err, sizeof err) == 0) {
+                resolve_mods_dir(selected_ver_id, 0, active_host, sizeof active_host, active_linux, sizeof active_linux);
+                n_local = scan_local_mods(active_host, lmods, 256);
+                if (meta) json_decref(meta);
+                meta = load_mods_meta(active_host);
+                if (deps > 0) snprintf(msg, sizeof msg, "Installed: %s (+%d deps)", fname, deps);
+                else snprintf(msg, sizeof msg, "Installed: %s", fname);
+            } else {
+                snprintf(msg, sizeof msg, "Install error: %s", err);
+            }
+        }
+
+        if (req_install_shader >= 0 && req_install_shader < n_sr) {
+            char fname[160] = "", err[256] = "";
+            if (install_modrinth_shader(smods[req_install_shader].slug, fname, sizeof fname, err, sizeof err) == 0) {
+                n_shaders = scan_shaderpacks(shader_files, 64);
+                if (smeta) json_decref(smeta);
+                smeta = load_shaders_meta();
+                iris_properties_update(fname, 0);
+                snprintf(msg, sizeof msg, "Installed shader: %s", fname);
+            } else {
+                snprintf(msg, sizeof msg, "Shader error: %s", err);
+            }
+        }
+
+        if (req_iris) {
+            char fname[160] = "", err[256] = "";
+            if (install_modrinth_mod_rec("iris", NULL, mc_ver, 0, write_host, fname, sizeof fname,
+                                         NULL, err, sizeof err) == 0) {
+                resolve_mods_dir(selected_ver_id, 0, active_host, sizeof active_host, active_linux, sizeof active_linux);
+                n_local = scan_local_mods(active_host, lmods, 256);
+                if (meta) json_decref(meta);
+                meta = load_mods_meta(active_host);
+                iris_properties_update(NULL, 1);
+                snprintf(msg, sizeof msg, "Installed Iris: %s (max shadows 4)", fname);
+            } else {
+                snprintf(msg, sizeof msg, "Iris install error: %s", err);
+            }
+        }
+
+        if (req_perf) {
+            int ok = install_perf_pack(mc_ver, write_host);
+            resolve_mods_dir(selected_ver_id, 0, active_host, sizeof active_host, active_linux, sizeof active_linux);
+            n_local = scan_local_mods(active_host, lmods, 256);
+            if (meta) json_decref(meta);
+            meta = load_mods_meta(active_host);
+            snprintf(msg, sizeof msg, "Switch Performance Pack: Installed %d/6 mods", ok);
+        }
+
+        cur_n = tab == 0 ? n_local : tab == 1 ? n_mr : n_sr;
+        if (cur_n <= 0) {
+            sel[tab] = 0;
+            scroll[tab] = 0;
         } else {
-            if (n_mr == 0) draw_text(f_med, "No Modrinth results. Press [Y] to search or change query.", 62, 168, muted);
-            for (int r = 0; r < rows && scroll[1] + r < n_mr; r++) {
-                MrMod *mm = &mmods[scroll[1] + r];
-                int ry = 148 + r * 43;
-                int is_sel = (scroll[1] + r == sel[1]);
-                if (is_sel) {
-                    draw_rect(46, ry, 1188, 38, 36, 62, 50, 255);
-                    draw_outline(46, ry, 1188, 38, 74, 222, 128, 255);
-                }
-                draw_text(f_med, mm->title, 62, ry + 7, is_sel ? white : muted);
+            if (sel[tab] < 0) sel[tab] = 0;
+            if (sel[tab] >= cur_n) sel[tab] = cur_n - 1;
+            max_scroll = cur_n > rows ? cur_n - rows : 0;
+            if (sel[tab] < scroll[tab]) scroll[tab] = sel[tab];
+            if (sel[tab] >= scroll[tab] + rows) scroll[tab] = sel[tab] - rows + 1;
+            if (scroll[tab] > max_scroll) scroll[tab] = max_scroll;
+            if (scroll[tab] < 0) scroll[tab] = 0;
+        }
+
+        SDL_SetRenderDrawColor(sdl_ren, RGB_BG, 255);
+        SDL_RenderClear(sdl_ren);
+
+        // Header chrome
+        draw_rect(0, 0, 1280, 66, RGB_CHROME, 255);
+        draw_rect(0, 66, 1280, 1, RGB_LINE, 255);
+        draw_text(f_big, "MOD MANAGER", 28, 16, UI_EMERALD);
+        int hx = 28 + text_width(f_big, "MOD MANAGER") + 16;
+        char mcv[80];
+        snprintf(mcv, sizeof mcv, "MC %.40s", mc_ver);
+        hx += draw_pill(f_sm, mcv, hx, 20, 26, RGB_SKY_BG, UI_SKY) + 12;
+        char folder[72];
+        snprintf(folder, sizeof folder, "Mods: %.40s", active_linux);
+        if (hx < 1080) draw_pill(f_sm, folder, hx, 20, 26, RGB_NEUTRAL_BG, UI_MUTED);
+        draw_btn(1116, 15, 136, 36, "< Back [B]", 4, touch_pressed(&ts, 1116, 15, 136, 36));
+
+        // Tabs + contextual action buttons
+        for (int t = 0; t < 3; t++) {
+            int bx = 28 + t * (210 + 10);
+            char tl[48];
+            if (t == 0) snprintf(tl, sizeof tl, "Installed Mods (%d)", n_local);
+            else if (t == 1) snprintf(tl, sizeof tl, "Modrinth Mods");
+            else snprintf(tl, sizeof tl, "Shaders (Iris)");
+            int pr = touch_pressed(&ts, bx, 78, 210, 38);
+            if (t == tab) {
+                draw_rrect(bx, 78, 210, 38, 12, RGB_SEL_FILL, 255);
+                draw_rrect_outline(bx, 78, 210, 38, 12, RGB_SEL_BORDER, 255);
+            } else {
+                draw_rrect(bx, 78, 210, 38, 12, pr ? 38 : 28, pr ? 53 : 39, pr ? 80 : 59, 255);
+                draw_rrect_outline(bx, 78, 210, 38, 12, RGB_BORDER, 255);
+            }
+            draw_text_centered(f_sm, tl, bx, 78, 210, 38, t == tab ? UI_BRIGHT_EMERALD : UI_MUTED);
+        }
+        if ((tab == 1 || tab == 2) && search_q[0]) {
+            char sq[96];
+            snprintf(sq, sizeof sq, "Q: %.40s", search_q);
+            draw_text_clipped(f_sm, sq, 690, 88, 265, UI_AMBER);
+        }
+        if (tab == 0) {
+            draw_btn(1112, 78, 140, 38, "Perf Pack (6) [+]", 1, touch_pressed(&ts, 1112, 78, 140, 38));
+        } else if (tab == 1) {
+            draw_btn(970, 78, 112, 38, "Search [Y]", 2, touch_pressed(&ts, 970, 78, 112, 38));
+            draw_btn(1092, 78, 160, 38, "Perf Pack (6) [+]", 1, touch_pressed(&ts, 1092, 78, 160, 38));
+        } else {
+            draw_btn(970, 78, 112, 38, "Search [Y]", 2, touch_pressed(&ts, 970, 78, 112, 38));
+            draw_btn(1092, 78, 160, 38, "Install Iris [X]", 1, touch_pressed(&ts, 1092, 78, 160, 38));
+        }
+
+        // List card
+        draw_rrect(28, 128, 1224, 522, 16, RGB_CARD, 255);
+        draw_rrect_outline(28, 128, 1224, 522, 16, RGB_BORDER, 255);
+        if (cur_n == 0) {
+            const char *empty = tab == 0 ? "No mods in this profile mods folder. Tap Modrinth Mods to browse."
+                              : tab == 1 ? "No Modrinth results. Tap Search or change the query."
+                                         : "No shaderpacks found. Tap Search or change the query.";
+            draw_text(f_med, empty, 56, 174, UI_MUTED);
+        }
+        for (int r = 0; r < rows && scroll[tab] + r < cur_n; r++) {
+            int idx = scroll[tab] + r;
+            int ry = 140 + r * row_h;
+            int is_sel = (idx == sel[tab]);
+            if (is_sel) {
+                draw_rrect(40, ry, 1184, row_h_tile, 10, RGB_SEL_FILL, 255);
+                draw_rrect_outline(40, ry, 1184, row_h_tile, 10, RGB_SEL_BORDER, 255);
+                draw_rrect(40, ry + 5, 4, row_h_tile - 10, 2, RGB_SEL_ACCENT, 255);
+            }
+            if (tab == 0) {
+                LocalMod *lm = &lmods[idx];
+                draw_text_clipped(f_med, lm->name, 56, ry + 9, 620, is_sel ? UI_WHITE : UI_TEXT);
+                char sz[32];
+                snprintf(sz, sizeof sz, "%.2f MB", (double)lm->size / (1024.0 * 1024.0));
+                draw_text_clipped(f_sm, sz, 830, ry + 12, 112, UI_MUTED);
+                int ptx = 968, pty = ry + 7, ptw = 110, pth = 28;
+                int ptp = touch_pressed(&ts, ptx, pty, ptw, pth);
+                draw_rrect(ptx, pty, ptw, pth, 14, lm->enabled ? (ptp ? 26 : 20) : (ptp ? 90 : 69),
+                           lm->enabled ? (ptp ? 101 : 83) : (ptp ? 36 : 26),
+                           lm->enabled ? (ptp ? 52 : 45) : (ptp ? 8 : 3), 255);
+                draw_rrect_outline(ptx, pty, ptw, pth, 14, lm->enabled ? 74 : 251,
+                                   lm->enabled ? 222 : 191, lm->enabled ? 128 : 36, 255);
+                draw_text_centered(f_sm, lm->enabled ? "ENABLED" : "DISABLED", ptx, pty, ptw, pth,
+                                   lm->enabled ? UI_EMERALD : UI_AMBER);
+                int dtx = 1112, dty = ry + 7, dtw = 96, dth = 28;
+                draw_btn(dtx, dty, dtw, dth, confirm_del == idx ? "Confirm?" : "Delete",
+                         confirm_del == idx ? 3 : 4, touch_pressed(&ts, dtx, dty, dtw, dth));
+            } else if (tab == 1) {
+                MrMod *mm = &mmods[idx];
+                draw_text_clipped(f_med, mm->title, 56, ry + 9, 306, is_sel ? UI_WHITE : UI_TEXT);
                 char dstr[32];
                 if (mm->downloads >= 1000000) snprintf(dstr, sizeof dstr, "%.1fM dl", (double)mm->downloads / 1e6);
                 else if (mm->downloads >= 1000) snprintf(dstr, sizeof dstr, "%.0fK dl", (double)mm->downloads / 1e3);
                 else snprintf(dstr, sizeof dstr, "%lld dl", mm->downloads);
-                draw_text(f_sm, dstr, 340, ry + 10, muted);
-                char short_d[68];
-                snprintf(short_d, sizeof short_d, "%.64s%s", mm->desc, strlen(mm->desc) > 64 ? "..." : "");
-                draw_text(f_sm, short_d, 440, ry + 10, muted);
+                draw_pill(f_sm, dstr, 376, ry + 9, 24, RGB_SKY_BG, UI_SKY);
+                draw_text_clipped(f_sm, mm->desc, 480, ry + 12, 504, UI_MUTED);
+                const char *mapped = meta ? json_string_value(json_object_get(meta, mm->slug)) : NULL;
                 int inst = 0;
-                for (int k = 0; k < n_local; k++) {
-                    if (substr_ci(lmods[k].name, mm->slug)) { inst = 1; break; }
+                if (mapped && mapped[0]) inst = 1;
+                else {
+                    for (int k = 0; k < n_local; k++)
+                        if (substr_ci(lmods[k].name, mm->slug)) { inst = 1; break; }
                 }
-                if (inst) draw_text(f_sm, "INSTALLED", 1090, ry + 10, green);
+                if (inst) draw_pill(f_sm, "INSTALLED", 996, ry + 9, 24, RGB_EMERALD_BG, UI_EMERALD);
+                draw_btn(1112, ry + 7, 96, 28, inst ? "Update" : "Install", inst ? 2 : 1,
+                         touch_pressed(&ts, 1112, ry + 7, 96, 28));
+            } else {
+                MrMod *mm = &smods[idx];
+                draw_text_clipped(f_med, mm->title, 56, ry + 9, 306, is_sel ? UI_WHITE : UI_TEXT);
+                char dstr[32];
+                if (mm->downloads >= 1000000) snprintf(dstr, sizeof dstr, "%.1fM dl", (double)mm->downloads / 1e6);
+                else if (mm->downloads >= 1000) snprintf(dstr, sizeof dstr, "%.0fK dl", (double)mm->downloads / 1e3);
+                else snprintf(dstr, sizeof dstr, "%lld dl", mm->downloads);
+                draw_pill(f_sm, dstr, 376, ry + 9, 24, RGB_SKY_BG, UI_SKY);
+                draw_text_clipped(f_sm, mm->desc, 480, ry + 12, 504, UI_MUTED);
+                if (shader_installed(mm->slug, smeta, shader_files, n_shaders))
+                    draw_pill(f_sm, "INSTALLED", 996, ry + 9, 24, RGB_EMERALD_BG, UI_EMERALD);
+                draw_btn(1112, ry + 7, 96, 28, "Install", 1, touch_pressed(&ts, 1112, ry + 7, 96, 28));
             }
         }
+        draw_scrollbar(1238, 140, 480, scroll[tab], rows, cur_n);
 
-        draw_rect(0, 650, 1280, 70, 22, 27, 38, 255);
-        draw_text(f_sm, msg, 36, 660, amber);
-        draw_text(f_sm,
-                  tab == 0 ? "[A] Toggle Enable   [X] Delete   [L/R] Modrinth   [B] Back"
-                           : "[A] Install Mod   [Y] Search   [L/R] Installed   [B] Back",
-                  36, 686, white);
+        // Footer chrome
+        draw_rect(0, 662, 1280, 58, RGB_CHROME, 255);
+        draw_rect(0, 662, 1280, 1, RGB_LINE, 255);
+        draw_text_clipped(f_sm, msg, 28, 671, 1224, UI_AMBER);
+        const char *help = tab == 0 ? "[A] Toggle  [X] Delete  [ZL/ZR] Page  [+] Perf Pack  [L/R] Tab  [B] Back  |  Tap rows/buttons or drag to scroll"
+                          : tab == 1 ? "[A] Install  [Y] Search  [ZL/ZR] Page  [+] Perf Pack  [L/R] Tab  [B] Back  |  Tap Install or drag to scroll"
+                                     : "[A] Install Shader  [X] Install Iris  [Y] Search  [L/R] Tab  [B] Back  |  Tap buttons or drag to scroll";
+        draw_text_clipped(f_sm, help, 28, 691, 1224, UI_MUTED);
         SDL_RenderPresent(sdl_ren);
+        dirty = 0;
     }
 
+    if (meta) json_decref(meta);
+    if (smeta) json_decref(smeta);
     free(lmods);
     free(mmods);
+    free(smods);
+    free(shader_files);
 }
 
 // --- Scrollable Minecraft Crash & Log Viewer ---
@@ -1375,112 +3033,519 @@ static void load_log_lines(const char *path, int keep_tail, char ***out_lines, i
     *out_count = n;
 }
 
+static int log_is_error_line(const char *ln) {
+    return strstr(ln, "ERROR") || strstr(ln, "Exception") || strstr(ln, "Fatal") ||
+           strstr(ln, "FATAL") || strstr(ln, "Caused by");
+}
+
 static void open_log_viewer(int crash_exit_code) {
+    char paths[4][600];
     char crash_path[512];
     find_latest_crash_report(crash_path, sizeof crash_path);
-    const char *paths[3] = {
-        LX_ROOT "/logs/latest.log",
-        crash_path,
-        LX_ROOT "/lx.log"
-    };
-    const int keep_tail[3] = { 1, 0, 1 };
-    const char *tab_names[3] = { "latest.log", "Crash Report", "lx.log" };
+    snprintf(paths[0], sizeof paths[0], "%s", LX_ROOT "/logs/latest.log");
+    snprintf(paths[1], sizeof paths[1], "%s", crash_path);
+    snprintf(paths[2], sizeof paths[2], "%s", file_exists_nonempty(LX_ROOT "/lx.prev.log", 0) ?
+             LX_ROOT "/lx.prev.log" : LX_ROOT "/lx.log");
+    snprintf(paths[3], sizeof paths[3], "%s", file_exists_nonempty(LX_ROOT "/h.prev.log", 0) ?
+             LX_ROOT "/h.prev.log" : LX_ROOT "/h.log");
+    const int keep_tail[4] = { 1, 0, 1, 1 };
+    const char *tab_names[4] = { "latest.log", "Crash Report", "lx.prev.log", "Mesa h.prev.log" };
 
-    char **lines[3] = { NULL, NULL, NULL };
-    int counts[3] = { 0, 0, 0 };
-    int scroll[3] = { 0, 0, 0 };
-    const int vis_rows = 21;
+    char **lines[4] = { NULL, NULL, NULL, NULL };
+    int counts[4] = { 0, 0, 0, 0 };
+    int scroll[4] = { 0, 0, 0, 0 };
+    const int vis_rows = 22;
+    const int line_h = 22;
 
-    for (int t = 0; t < 3; t++) {
+    for (int t = 0; t < 4; t++) {
         load_log_lines(paths[t], keep_tail[t], &lines[t], &counts[t]);
         if (keep_tail[t] && counts[t] > vis_rows) scroll[t] = counts[t] - vis_rows;
     }
 
     int tab = 0;
-    if (counts[0] == 0 && counts[1] > 0) tab = 1;
-    else if (counts[0] == 0 && counts[2] > 0) tab = 2;
+    if (counts[0] == 0) {
+        if (counts[1] > 0) tab = 1;
+        else if (counts[2] > 0) tab = 2;
+        else if (counts[3] > 0) tab = 3;
+    }
 
+    TouchState ts = {0};
+    int dirty = 1, drag_accum = 0;
     unsigned hold_tick = 0;
+    char log_status[128] = "";
     while (appletMainLoop()) {
         padUpdate(&pad);
         u64 down = padGetButtonsDown(&pad);
         u64 held = padGetButtons(&pad);
-        if (down & (HidNpadButton_B | HidNpadButton_Minus)) break;
-        if (down & HidNpadButton_L) tab = (tab + 2) % 3;
-        if (down & HidNpadButton_R) tab = (tab + 1) % 3;
+        poll_touch(&ts);
+        if ((down & (HidNpadButton_B | HidNpadButton_Minus)) || touch_tapped(&ts, 1116, 15, 136, 36)) break;
+        if (down || ts.changed) dirty = 1;
 
-        int max_sc = counts[tab] > vis_rows ? (counts[tab] - vis_rows) : 0;
         int do_up = (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
         int do_dn = (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
-        if (!do_up && !do_dn && ((held & (HidNpadButton_Up | HidNpadButton_StickLUp | HidNpadButton_Down | HidNpadButton_StickLDown)) != 0)) {
+        u64 nav = HidNpadButton_Up | HidNpadButton_StickLUp | HidNpadButton_Down | HidNpadButton_StickLDown;
+        if (!do_up && !do_dn && (held & nav)) {
             if (++hold_tick > 14 && (hold_tick % 3 == 0)) {
                 do_up = (held & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
                 do_dn = (held & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
             }
-        } else if (!(held & (HidNpadButton_Up | HidNpadButton_StickLUp | HidNpadButton_Down | HidNpadButton_StickLDown))) {
+        } else if (!(held & nav)) {
             hold_tick = 0;
+        }
+        if (do_up || do_dn) dirty = 1;
+        if (!dirty) {
+            svcSleepThread(16000000ll);
+            continue;
+        }
+
+        if (ts.tapped && ts.tap_y >= 78 && ts.tap_y <= 116) {
+            for (int t = 0; t < 4; t++) {
+                int bx = 28 + t * 192;
+                if (touch_tapped(&ts, bx, 78, 184, 38)) { tab = t; log_status[0] = 0; break; }
+            }
+        }
+        if (down & HidNpadButton_L) { tab = (tab + 3) % 4; log_status[0] = 0; }
+        if (down & HidNpadButton_R) { tab = (tab + 1) % 4; log_status[0] = 0; }
+
+        int max_sc = counts[tab] > vis_rows ? (counts[tab] - vis_rows) : 0;
+        if (!ts.active) drag_accum = 0;
+        if (ts.active && ts.dragging && pt_in(ts.down_x, ts.down_y, 28, 128, 1224, 522)) {
+            drag_accum += ts.drag_dy;
+            while (drag_accum <= -line_h) {
+                drag_accum += line_h;
+                if (scroll[tab] < max_sc) scroll[tab]++;
+            }
+            while (drag_accum >= line_h) {
+                drag_accum -= line_h;
+                if (scroll[tab] > 0) scroll[tab]--;
+            }
+            if (scroll[tab] < 0) scroll[tab] = 0;
+            if (scroll[tab] > max_sc) scroll[tab] = max_sc;
+            dirty = 1;
         }
         if (do_up && scroll[tab] > 0) scroll[tab]--;
         if (do_dn && scroll[tab] < max_sc) scroll[tab]++;
         if (down & HidNpadButton_ZL) { scroll[tab] -= 18; if (scroll[tab] < 0) scroll[tab] = 0; }
         if (down & HidNpadButton_ZR) { scroll[tab] += 18; if (scroll[tab] > max_sc) scroll[tab] = max_sc; }
 
-        SDL_SetRenderDrawColor(sdl_ren, 15, 18, 25, 255);
-        SDL_RenderClear(sdl_ren);
-        SDL_Color white = { 226, 232, 240, 255 };
-        SDL_Color green = { 74, 222, 128, 255 };
-        SDL_Color muted = { 148, 163, 184, 255 };
-        SDL_Color amber = { 251, 191, 36, 255 };
-        SDL_Color red   = { 248, 113, 113, 255 };
-
-        draw_rect(0, 0, 1280, 74, 22, 27, 38, 255);
-        draw_text(f_big, "MINECRAFT CRASH / LOG VIEWER", 36, 20, green);
-        if (crash_exit_code != 0) {
-            char eb[64]; snprintf(eb, sizeof eb, "Last exit code: %d", crash_exit_code);
-            draw_text(f_med, eb, 980, 24, red);
+        int do_topend = (down & HidNpadButton_Y) != 0 || touch_tapped(&ts, 1120, 78, 132, 38);
+        int do_error = (down & HidNpadButton_X) != 0 || touch_tapped(&ts, 956, 78, 154, 38);
+        if (do_topend) {
+            if (scroll[tab] >= max_sc) scroll[tab] = 0;
+            else scroll[tab] = max_sc;
+            snprintf(log_status, sizeof log_status, "%s", scroll[tab] ? "Jumped to bottom" : "Jumped to top");
+        }
+        if (do_error) {
+            if (counts[tab] <= 0) {
+                snprintf(log_status, sizeof log_status, "No log lines");
+            } else {
+                int start = scroll[tab] + 1;
+                int found = -1;
+                for (int i = 0; i < counts[tab]; i++) {
+                    int idx = (start + i) % counts[tab];
+                    if (log_is_error_line(lines[tab][idx])) { found = idx; break; }
+                }
+                if (found >= 0) {
+                    scroll[tab] = found > max_sc ? max_sc : found;
+                    snprintf(log_status, sizeof log_status, "Match at line %d", found + 1);
+                } else {
+                    snprintf(log_status, sizeof log_status, "No error lines found");
+                }
+            }
         }
 
-        for (int t = 0; t < 3; t++) {
-            int tx = 36 + t * 230;
-            draw_rect(tx, 90, 214, 36, t == tab ? 38 : 26, t == tab ? 88 : 31, t == tab ? 60 : 42, 255);
-            draw_outline(tx, 90, 214, 36, t == tab ? 74 : 52, t == tab ? 222 : 62, t == tab ? 128 : 80, 255);
-            draw_text(f_sm, tab_names[t], tx + 16, 99, t == tab ? white : muted);
+        SDL_SetRenderDrawColor(sdl_ren, RGB_BG, 255);
+        SDL_RenderClear(sdl_ren);
+
+        // Header chrome
+        draw_rect(0, 0, 1280, 66, RGB_CHROME, 255);
+        draw_rect(0, 66, 1280, 1, RGB_LINE, 255);
+        draw_text(f_big, "CRASH & LOG VIEWER", 28, 16, UI_EMERALD);
+        if (crash_exit_code != 0) {
+            char eb[64];
+            snprintf(eb, sizeof eb, "Exit Code: %d", crash_exit_code);
+            int ex = 28 + text_width(f_big, "CRASH & LOG VIEWER") + 16;
+            if (ex < 1080) draw_pill(f_sm, eb, ex, 21, 24, RGB_RED_BG, UI_RED);
+        }
+        draw_btn(1116, 15, 136, 36, "< Back [B]", 4, touch_pressed(&ts, 1116, 15, 136, 36));
+
+        // Tabs + action buttons
+        for (int t = 0; t < 4; t++) {
+            int bx = 28 + t * 192;
+            int pr = touch_pressed(&ts, bx, 78, 184, 38);
+            if (t == tab) {
+                draw_rrect(bx, 78, 184, 38, 12, RGB_SEL_FILL, 255);
+                draw_rrect_outline(bx, 78, 184, 38, 12, RGB_SEL_BORDER, 255);
+            } else {
+                draw_rrect(bx, 78, 184, 38, 12, pr ? 38 : 28, pr ? 53 : 39, pr ? 80 : 59, 255);
+                draw_rrect_outline(bx, 78, 184, 38, 12, RGB_BORDER, 255);
+            }
+            draw_text_centered(f_sm, tab_names[t], bx, 78, 184, 38, t == tab ? UI_BRIGHT_EMERALD : UI_MUTED);
         }
         if (counts[tab] > 0) {
             char pos[64];
             snprintf(pos, sizeof pos, "Lines %d-%d / %d", scroll[tab] + 1,
                      (scroll[tab] + vis_rows < counts[tab]) ? (scroll[tab] + vis_rows) : counts[tab],
                      counts[tab]);
-            draw_text(f_sm, pos, 1020, 99, muted);
+            draw_text_clipped(f_sm, pos, 802, 89, 146, UI_MUTED);
         }
+        draw_btn(956, 78, 154, 38, "Next Error [X]", 3, touch_pressed(&ts, 956, 78, 154, 38));
+        draw_btn(1120, 78, 132, 38, "Top/End [Y]", 0, touch_pressed(&ts, 1120, 78, 132, 38));
 
-        draw_rect(36, 138, 1208, 496, 18, 22, 31, 255);
-        draw_outline(36, 138, 1208, 496, 46, 56, 74, 255);
-
+        // Log card
+        draw_rrect(28, 128, 1224, 522, 16, RGB_CARD, 255);
+        draw_rrect_outline(28, 128, 1224, 522, 16, RGB_BORDER, 255);
         if (counts[tab] == 0) {
-            draw_text(f_med, tab == 1 ? "No crash reports found in sdmc:/mc/crash-reports." : "Log file is empty or missing.", 62, 168, muted);
+            draw_text(f_med, tab == 1 ? "No crash reports found in sdmc:/mc/crash-reports." : "Log file is empty or missing.",
+                      52, 164, UI_MUTED);
         } else {
             for (int r = 0; r < vis_rows && scroll[tab] + r < counts[tab]; r++) {
                 const char *ln = lines[tab][scroll[tab] + r];
                 if (!ln[0]) continue;
-                SDL_Color lc = white;
+                SDL_Color lc = UI_TEXT;
                 if (strstr(ln, "ERROR") || strstr(ln, "Exception") || strstr(ln, "Fatal") ||
                     strstr(ln, "Caused by") || strstr(ln, "Incompatible") || strstr(ln, "requires") || strstr(ln, "missing")) {
-                    lc = red;
+                    lc = UI_RED;
                 } else if (strstr(ln, "WARN") || strstr(ln, "Fix:")) {
-                    lc = amber;
+                    lc = UI_AMBER;
                 }
-                draw_text(f_sm, ln, 50, 148 + r * 22, lc);
+                draw_text_clipped(f_sm, ln, 48, 140 + r * line_h, 1178, lc);
+            }
+        }
+        draw_scrollbar(1238, 140, 484, scroll[tab], vis_rows, counts[tab]);
+
+        // Footer chrome
+        draw_rect(0, 662, 1280, 58, RGB_CHROME, 255);
+        draw_rect(0, 662, 1280, 1, RGB_LINE, 255);
+        draw_text_clipped(f_sm, paths[tab][0] ? paths[tab] : "(none)", 28, 671, 760, UI_MUTED);
+        if (log_status[0]) draw_text_clipped(f_sm, log_status, 800, 671, 452, UI_AMBER);
+        draw_text_clipped(f_sm,
+                          "[Up/Down] Scroll  [ZL/ZR] Page  [L/R] Tab  [X] Next Error  [Y] Top/End  [B] Back  |  Tap buttons or drag log to scroll",
+                          28, 691, 1224, UI_MUTED);
+        SDL_RenderPresent(sdl_ren);
+        dirty = 0;
+    }
+
+    for (int t = 0; t < 4; t++) free_log_lines(lines[t], counts[t]);
+}
+
+static int is_online(int nifm_ok) {
+    if (!nifm_ok) return 1;
+    NifmInternetConnectionType ct = NifmInternetConnectionType_WiFi;
+    u32 ws = 0;
+    NifmInternetConnectionStatus st = NifmInternetConnectionStatus_ConnectingUnknown1;
+    Result rc = nifmGetInternetConnectionStatus(&ct, &ws, &st);
+    return R_SUCCEEDED(rc) && st == NifmInternetConnectionStatus_Connected;
+}
+
+static int clear_asset_verify_cache(void) {
+    DIR *d = opendir(LX_ROOT "/assets/indexes");
+    if (!d) return 0;
+    int removed = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (len <= 9 || strcmp(de->d_name + len - 9, ".verified")) continue;
+        char path[1024];
+        snprintf(path, sizeof path, LX_ROOT "/assets/indexes/%.255s", de->d_name);
+        if (unlink(path) == 0) removed++;
+    }
+    closedir(d);
+    return removed;
+}
+
+static void apply_runtime_cfg(void) {
+    lx_gyro_enabled = cfg.gyro_enabled;
+    lx_gyro_sens = cfg.gyro_sens;
+    lx_game_height = game_heights[cfg.video_mode];
+    lx_glthread_enabled = cfg.mesa_glthread;
+    lx_gyro_invert_y = cfg.gyro_invert_y;
+    lx_padkbm_mode = cfg.padkbm_mode;
+    lx_padpos_enabled = cfg.padpos;
+    lx_audio_enabled = cfg.audio_enabled;
+    lx_vsync_mode = cfg.vsync_mode;
+    lx_dxt_mode = cfg.dxt_mode;
+    lx_perf_enabled = cfg.perf_log || access(LX_ROOT "/perf", F_OK) == 0;
+}
+
+static const char *const settings_labels[] = {
+    "Username", "JVM RAM", "Resolution", "Gyro Aim", "Gyro Sensitivity", "Gyro Invert Y",
+    "Controller Mode", "Button Layout", "Mesa GLThread", "Perf & GC Logging", "Audio",
+    "VSync Mode", "GC Mode", "Texture DXT",
+    "Action: Apply CPU Preset (8 Render / 5 Sim)",
+    "Action: Clear Asset Verify Cache (Repair on next launch)",
+    "Action: Refresh Mojang Version Manifest"
+};
+
+static void settings_value(int row, char *out, size_t cap) {
+    switch (row) {
+    case 0: snprintf(out, cap, "%.31s", cfg.username); break;
+    case 1: snprintf(out, cap, "%d MiB", cfg.ram_mb); break;
+    case 2:
+        if (game_heights[cfg.video_mode] == 0) snprintf(out, cap, "Auto (720p/540p)");
+        else snprintf(out, cap, "%dp", game_heights[cfg.video_mode]);
+        break;
+    case 3: snprintf(out, cap, "%s", cfg.gyro_enabled ? "ON" : "OFF"); break;
+    case 4: snprintf(out, cap, "%.1fx", cfg.gyro_sens); break;
+    case 5: snprintf(out, cap, "%s", cfg.gyro_invert_y ? "ON" : "OFF"); break;
+    case 6:
+        snprintf(out, cap, "%s", cfg.padkbm_mode == 1 ? "Force Pad-KBM" :
+                 cfg.padkbm_mode == 2 ? "Force Native GLFW" : "Auto");
+        break;
+    case 7: snprintf(out, cap, "%s", cfg.padpos ? "Xbox (Positional)" : "Nintendo (A/B)"); break;
+    case 8: snprintf(out, cap, "%s", cfg.mesa_glthread ? "ON (Experimental)" : "OFF"); break;
+    case 9: snprintf(out, cap, "%s", cfg.perf_log ? "ON" : "OFF"); break;
+    case 10: snprintf(out, cap, "%s", cfg.audio_enabled ? "ON" : "OFF"); break;
+    case 11:
+        snprintf(out, cap, "%s", cfg.vsync_mode == 1 ? "Force OFF (Max FPS)" :
+                 cfg.vsync_mode == 2 ? "Force 60Hz" :
+                 cfg.vsync_mode == 3 ? "Half 30Hz (Shaders)" : "Game Default");
+        break;
+    case 12: snprintf(out, cap, "%s", cfg.gc_mode == 1 ? "ParallelGC (2T Fast GC)" : "SerialGC (Low RAM)"); break;
+    case 13:
+        snprintf(out, cap, "%s", cfg.dxt_mode == 1 ? "Always On" :
+                 cfg.dxt_mode == 2 ? "Off" : "Auto (Off w/ Iris)");
+        break;
+    case 14: case 15: case 16: snprintf(out, cap, "Run"); break;
+    }
+}
+
+static void open_settings_modal(int nifm_ok) {
+    const int n_items = (int)(sizeof settings_labels / sizeof settings_labels[0]);
+    const int visible = 12;
+    const int row_y0 = 102, row_h = 42, tile_h = 38;
+    const int row_x = 106, row_w = 1056;
+    int sel = 0, scroll = 0, dirty = 1, drag_accum = 0;
+    unsigned hold_tick = 0;
+    char status[192] = "Tap a setting or its arrows, or drag to scroll. [B] Back.";
+    TouchState ts = {0};
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        u64 down = padGetButtonsDown(&pad), held = padGetButtons(&pad);
+        poll_touch(&ts);
+        if ((down & (HidNpadButton_B | HidNpadButton_Minus)) || touch_tapped(&ts, 1116, 15, 136, 36)) break;
+        if (down || ts.changed) dirty = 1;
+        int do_up = (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
+        int do_dn = (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
+        u64 nav = HidNpadButton_Up | HidNpadButton_StickLUp | HidNpadButton_Down | HidNpadButton_StickLDown;
+        if (!do_up && !do_dn && (held & nav)) {
+            if (++hold_tick > 14 && (hold_tick % 3 == 0)) {
+                do_up = (held & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
+                do_dn = (held & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
+            }
+        } else if (!(held & nav)) hold_tick = 0;
+        if (do_up || do_dn) dirty = 1;
+        if (!dirty) { svcSleepThread(16000000ll); continue; }
+
+        int dir = 0, act = 0;
+        if (ts.tapped) {
+            int tx = ts.tap_x, ty = ts.tap_y;
+            if (ty >= row_y0 && ty < row_y0 + visible * row_h) {
+                int r = (ty - row_y0) / row_h;
+                int ry = row_y0 + r * row_h;
+                int idx = scroll + r;
+                if (r >= 0 && r < visible && idx >= 0 && idx < n_items &&
+                    tx >= row_x && tx < row_x + row_w && ty >= ry && ty <= ry + tile_h) {
+                    sel = idx;
+                    if (idx >= 1 && idx <= 13) {
+                        if (pt_in(tx, ty, 760, ry + 4, 40, 30)) dir = -1;
+                        else if (pt_in(tx, ty, 1110, ry + 4, 40, 30)) dir = 1;
+                        else act = 1;
+                    } else {
+                        act = 1;
+                    }
+                }
             }
         }
 
-        draw_rect(0, 650, 1280, 70, 22, 27, 38, 255);
-        draw_text(f_sm, paths[tab][0] ? paths[tab] : "(none)", 36, 660, muted);
-        draw_text(f_sm, "[Up/Down] Scroll   [ZL/ZR] Page   [L/R] Switch Tab   [B] Back to Launcher", 36, 686, white);
-        SDL_RenderPresent(sdl_ren);
-    }
+        int max_scroll = n_items > visible ? n_items - visible : 0;
+        if (!ts.active) drag_accum = 0;
+        if (ts.active && ts.dragging && pt_in(ts.down_x, ts.down_y, 90, 88, 1100, 562)) {
+            drag_accum += ts.drag_dy;
+            while (drag_accum <= -row_h) {
+                drag_accum += row_h;
+                if (scroll < max_scroll) scroll++;
+            }
+            while (drag_accum >= row_h) {
+                drag_accum -= row_h;
+                if (scroll > 0) scroll--;
+            }
+            if (scroll < 0) scroll = 0;
+            if (scroll > max_scroll) scroll = max_scroll;
+            if (sel < scroll) sel = scroll;
+            if (sel >= scroll + visible) sel = scroll + visible - 1;
+            if (sel >= n_items) sel = n_items - 1;
+            dirty = 1;
+        }
 
-    for (int t = 0; t < 3; t++) free_log_lines(lines[t], counts[t]);
+        if (do_up && sel > 0) sel--;
+        if (do_dn && sel < n_items - 1) sel++;
+        if (down & HidNpadButton_ZL) { sel -= 10; if (sel < 0) sel = 0; dirty = 1; }
+        if (down & HidNpadButton_ZR) { sel += 10; if (sel >= n_items) sel = n_items - 1; dirty = 1; }
+        if (sel < scroll) scroll = sel;
+        if (sel >= scroll + visible) scroll = sel - visible + 1;
+        if (scroll > max_scroll) scroll = max_scroll;
+        if (scroll < 0) scroll = 0;
+
+        if (down & HidNpadButton_Right) dir = 1;
+        else if (down & HidNpadButton_Left) dir = -1;
+        if (down & HidNpadButton_A) act = 1;
+
+        int changed = 0;
+        switch (sel) {
+        case 0:
+            if (act) { edit_username_kbd(); snprintf(status, sizeof status, "Username saved."); }
+            break;
+        case 1: {
+            int d = dir ? dir : (act ? 1 : 0);
+            if (d) {
+                int k = 0; while (k < 6 && ram_steps[k] != cfg.ram_mb) k++;
+                if (k >= 6) { k = 0; while (k < 5 && ram_steps[k] <= cfg.ram_mb) k++; }
+                k = (k + d + 6) % 6;
+                cfg.ram_mb = ram_steps[k];
+                changed = 1;
+            }
+            break;
+        }
+        case 2: {
+            int d = dir ? dir : (act ? 1 : 0);
+            if (d) {
+                cfg.video_mode = (cfg.video_mode + d + 4) % 4;
+                changed = 1;
+            }
+            break;
+        }
+        case 3: if (act || dir) { cfg.gyro_enabled = !cfg.gyro_enabled; changed = 1; } break;
+        case 4: {
+            int d = dir ? dir : (act ? 1 : 0);
+            if (d) {
+                int k = 0; while (k < 7 && sens_steps[k] < cfg.gyro_sens - 0.05f) k++;
+                k = (k + d + 7) % 7;
+                cfg.gyro_sens = sens_steps[k];
+                changed = 1;
+            }
+            break;
+        }
+        case 5: if (act || dir) { cfg.gyro_invert_y = !cfg.gyro_invert_y; changed = 1; } break;
+        case 6: {
+            int d = dir ? dir : (act ? 1 : 0);
+            if (d) { cfg.padkbm_mode = (cfg.padkbm_mode + d + 3) % 3; changed = 1; }
+            break;
+        }
+        case 7: if (act || dir) { cfg.padpos = !cfg.padpos; changed = 1; } break;
+        case 8: if (act || dir) { cfg.mesa_glthread = !cfg.mesa_glthread; changed = 1; } break;
+        case 9: if (act || dir) { cfg.perf_log = !cfg.perf_log; changed = 1; } break;
+        case 10: if (act || dir) { cfg.audio_enabled = !cfg.audio_enabled; changed = 1; } break;
+        case 11: {
+            int d = dir ? dir : (act ? 1 : 0);
+            if (d) { cfg.vsync_mode = (cfg.vsync_mode + d + 4) % 4; changed = 1; }
+            break;
+        }
+        case 12: {
+            int d = dir ? dir : (act ? 1 : 0);
+            if (d) { cfg.gc_mode = (cfg.gc_mode + d + 2) % 2; changed = 1; }
+            break;
+        }
+        case 13: {
+            int d = dir ? dir : (act ? 1 : 0);
+            if (d) { cfg.dxt_mode = (cfg.dxt_mode + d + 3) % 3; changed = 1; }
+            break;
+        }
+        case 14:
+            if (act) {
+                int rc = apply_cpu_profile();
+                snprintf(status, sizeof status, "%s", rc == 0 ?
+                         "CPU preset applied. You can adjust distances in Minecraft." :
+                         "Could not apply CPU preset. Check options.txt and SD card space.");
+            }
+            break;
+        case 15:
+            if (act) {
+                int removed = clear_asset_verify_cache();
+                snprintf(status, sizeof status, "Cleared %d asset verify stamp%s.", removed, removed == 1 ? "" : "s");
+            }
+            break;
+        case 16:
+            if (act) {
+                render_progress_screen("Refresh Version Manifest", "Fetching version_manifest_v2.json...", 0, 0, 0, 0);
+                load_manifest(is_online(nifm_ok));
+                snprintf(status, sizeof status, "Version manifest refreshed (%d versions).", n_all_vers);
+            }
+            break;
+        }
+        if (changed) {
+            apply_runtime_cfg();
+            save_cfg();
+        }
+
+        SDL_SetRenderDrawColor(sdl_ren, RGB_BG, 255);
+        SDL_RenderClear(sdl_ren);
+
+        // Header chrome
+        draw_rect(0, 0, 1280, 66, RGB_CHROME, 255);
+        draw_rect(0, 66, 1280, 1, RGB_LINE, 255);
+        draw_text(f_big, "SETTINGS & TUNING", 28, 16, UI_EMERALD);
+        draw_btn(1116, 15, 136, 36, "< Back [B]", 4, touch_pressed(&ts, 1116, 15, 136, 36));
+
+        // Scrollable settings card
+        draw_rrect(90, 88, 1100, 562, 16, RGB_CARD, 255);
+        draw_rrect_outline(90, 88, 1100, 562, 16, RGB_BORDER, 255);
+        for (int r = 0; r < visible && scroll + r < n_items; r++) {
+            int i = scroll + r;
+            int ry = row_y0 + r * row_h;
+            int is_sel = (i == sel);
+            if (is_sel) {
+                draw_rrect(row_x, ry, row_w, tile_h, 10, RGB_SEL_FILL, 255);
+                draw_rrect_outline(row_x, ry, row_w, tile_h, 10, RGB_SEL_BORDER, 255);
+                draw_rrect(row_x, ry + 4, 4, tile_h - 8, 2, RGB_SEL_ACCENT, 255);
+            }
+            TTF_Font *lf = i <= 13 ? f_med : f_sm;
+            int ly = i <= 13 ? ry + 7 : ry + 10;
+            draw_text_clipped(lf, settings_labels[i], 122, ly, 620, is_sel ? UI_WHITE : UI_TEXT);
+
+            if (i == 0) {
+                int pr = touch_pressed(&ts, 760, ry + 4, 390, 30);
+                draw_rrect(760, ry + 4, 390, 30, 15, pr ? 7 : 12, pr ? 89 : 74, pr ? 133 : 110, 255);
+                draw_rrect_outline(760, ry + 4, 390, 30, 15, RGB_SKY_FG, 255);
+                char uval[64];
+                snprintf(uval, sizeof uval, "Edit  |  %.28s", cfg.username);
+                draw_text_clipped(f_sm, uval, 776, ry + 10, 358, UI_WHITE);
+            } else if (i >= 14) {
+                int pr = touch_pressed(&ts, 760, ry + 4, 390, 30);
+                draw_rrect(760, ry + 4, 390, 30, 15, pr ? 21 : 20, pr ? 128 : 83, pr ? 61 : 45, 255);
+                draw_rrect_outline(760, ry + 4, 390, 30, 15, RGB_CTA_BORDER, 255);
+                draw_text_centered(f_sm, "Run", 760, ry + 4, 390, 30, UI_WHITE);
+            } else {
+                int cpr = touch_pressed(&ts, 760, ry + 4, 390, 30);
+                int lpr = touch_pressed(&ts, 760, ry + 4, 40, 30);
+                int rpr = touch_pressed(&ts, 1110, ry + 4, 40, 30);
+                draw_rrect(760, ry + 4, 390, 30, 15, cpr ? 38 : 28, cpr ? 53 : 39, cpr ? 80 : 59, 255);
+                draw_rrect_outline(760, ry + 4, 390, 30, 15, is_sel ? 46 : 36, is_sel ? 111 : 48, is_sel ? 82 : 71, 255);
+                draw_text_centered(f_med, "<", 760, ry + 4, 40, 30, lpr ? UI_WHITE : UI_MUTED);
+                draw_text_centered(f_med, ">", 1110, ry + 4, 40, 30, rpr ? UI_WHITE : UI_MUTED);
+                char val[64];
+                settings_value(i, val, sizeof val);
+                draw_text_centered(f_sm, val, 802, ry + 4, 306, 30, is_sel ? UI_BRIGHT_EMERALD : UI_WHITE);
+            }
+        }
+        draw_scrollbar(1172, row_y0, 504, scroll, visible, n_items);
+        {
+            char pg[64];
+            int last = scroll + visible < n_items ? scroll + visible : n_items;
+            snprintf(pg, sizeof pg, "Showing %d-%d of %d  |  Drag to scroll", scroll + 1, last, n_items);
+            draw_text_clipped(f_sm, pg, 106, 620, 700, UI_MUTED);
+        }
+
+        // Footer chrome
+        draw_rect(0, 662, 1280, 58, RGB_CHROME, 255);
+        draw_rect(0, 662, 1280, 1, RGB_LINE, 255);
+        draw_text_clipped(f_sm, status, 28, 671, 1224, UI_AMBER);
+        draw_text_clipped(f_sm,
+                          "[Up/Down or ZL/ZR] Select  [Left/Right or A] Change/Run  [B] Back  |  Tap controls, arrows or drag to scroll",
+                          28, 691, 1224, UI_MUTED);
+        SDL_RenderPresent(sdl_ren);
+        dirty = 0;
+    }
 }
 
 int lx_launcher_run(char **out_argv, int max_args) {
@@ -1489,7 +3554,7 @@ int lx_launcher_run(char **out_argv, int max_args) {
     mkdir(LX_ROOT "/libraries", 0777);
     mkdir(LX_ROOT "/assets", 0777);
 
-    socketInitializeDefault();
+    int nifm_ok = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
     int psm_ok = R_SUCCEEDED(psmInitialize());
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
@@ -1498,12 +3563,13 @@ int lx_launcher_run(char **out_argv, int max_args) {
         lx_log_flush();
         if (g_dl_curl) { curl_easy_cleanup(g_dl_curl); g_dl_curl = NULL; }
         curl_global_cleanup();
+        if (nifm_ok) nifmExit();
         if (psm_ok) psmExit();
-        socketExit();
         return -1;
     }
     sdl_win = SDL_CreateWindow("mc-nx-jvm", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720, SDL_WINDOW_SHOWN);
     sdl_ren = SDL_CreateRenderer(sdl_win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (sdl_ren) SDL_SetRenderDrawBlendMode(sdl_ren, SDL_BLENDMODE_BLEND);
     TTF_Init();
 
     f_big = TTF_OpenFontRW(SDL_RWFromConstMem(font_bin, (int)font_bin_size), 1, 28);
@@ -1514,15 +3580,16 @@ int lx_launcher_run(char **out_argv, int max_args) {
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
-    load_cfg();
-
-    render_progress_screen("Minecraft Switch Launcher", "Fetching Mojang version manifest...", 0, 0, 0, 0);
-    load_manifest(1);
+    int online = is_online(nifm_ok);
+    render_progress_screen("Minecraft Switch Launcher",
+                           online ? "Fetching Mojang version manifest..." : "Offline: loading cached manifest...",
+                           0, 0, 0, 0);
+    load_manifest(online);
     lx_logf("launcher: manifest loaded (%d versions)\n", n_all_vers);
     lx_log_flush();
 
     int sel = 0, scroll = 0, launched_n = -1;
-    char status_msg[256] = "Ready. Pick any version and press [A] to Download & Play.";
+    char status_msg[256] = "Ready. Pick any version and press [A] or tap PLAY.";
     rebuild_filter(&sel);
 
     FILE *lef = fopen(LX_ROOT "/last_exit", "r");
@@ -1532,7 +3599,7 @@ int lx_launcher_run(char **out_argv, int max_args) {
         fclose(lef);
         remove(LX_ROOT "/last_exit");
         if (last_code != 0) {
-            snprintf(status_msg, sizeof status_msg, "Previous launch exited with code %d. Press [B] anytime for logs.", last_code);
+            snprintf(status_msg, sizeof status_msg, "Previous launch exited with code %d. Tap Logs or press [B] anytime.", last_code);
             open_log_viewer(last_code);
         }
     }
@@ -1540,53 +3607,181 @@ int lx_launcher_run(char **out_argv, int max_args) {
     u32 bat_pct = 0;
     PsmChargerType chg_type = PsmChargerType_Unconnected;
     unsigned bat_tick = 0;
-
-    static const char *filter_names[4] = { "Releases", "Snapshots", "All Versions", "Installed Only" };
-    static const int ram_steps[6] = { 768, 896, 1024, 1280, 1408, 1536 };
-    static const float sens_steps[7] = { 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f };
+    int dirty = 1, drag_accum = 0;
+    unsigned hold_tick = 0;
+    const int rows = 10, row_h = 48, row_tile_h = 42;
+    TouchState ts = {0};
 
     while (appletMainLoop()) {
         if (psm_ok && (bat_tick++ % 60 == 0)) {
-            psmGetBatteryChargePercentage(&bat_pct);
-            psmGetChargerType(&chg_type);
+            u32 np = bat_pct;
+            PsmChargerType nc = chg_type;
+            psmGetBatteryChargePercentage(&np);
+            psmGetChargerType(&nc);
+            if (np != bat_pct || nc != chg_type) {
+                bat_pct = np;
+                chg_type = nc;
+                dirty = 1;
+            }
         }
         padUpdate(&pad);
-        u64 down = padGetButtonsDown(&pad);
-        if (down & HidNpadButton_Minus) { launched_n = -1; break; }
-        if (down & HidNpadButton_B) open_log_viewer(0);
+        u64 down = padGetButtonsDown(&pad), held = padGetButtons(&pad);
+        poll_touch(&ts);
+        if (down || ts.changed) dirty = 1;
+        if ((down & HidNpadButton_Minus) || touch_tapped(&ts, 1156, 15, 96, 36)) {
+            launched_n = -1;
+            break;
+        }
+
+        int do_up = (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
+        int do_dn = (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
+        u64 nav = HidNpadButton_Up | HidNpadButton_StickLUp | HidNpadButton_Down | HidNpadButton_StickLDown;
+        if (!do_up && !do_dn && (held & nav)) {
+            if (++hold_tick > 14 && (hold_tick % 3 == 0)) {
+                do_up = (held & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0;
+                do_dn = (held & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0;
+            }
+        } else if (!(held & nav)) {
+            hold_tick = 0;
+        }
+        if (do_up || do_dn) dirty = 1;
+        if (!dirty) {
+            svcSleepThread(16000000ll);
+            continue;
+        }
+
+        int activate = 0;
+        int req_logs = 0, req_mods = 0, req_settings = 0, req_user = 0, req_fabric = 0;
+        int req_ram_next = 0, req_sens_next = 0, req_res_next = 0, req_gyro_toggle = 0;
+
+        if (ts.tapped) {
+            int tx = ts.tap_x, ty = ts.tap_y;
+            if (touch_tapped(&ts, 1028, 15, 120, 36)) req_logs = 1;
+            if (ty >= 78 && ty <= 116) {
+                for (int t = 0; t < FILTER_COUNT; t++) {
+                    int bx = 28 + t * 246;
+                    if (touch_tapped(&ts, bx, 78, 236, 38)) {
+                        cfg.filter = t;
+                        rebuild_filter(&sel);
+                        scroll = 0;
+                        save_cfg();
+                        break;
+                    }
+                }
+            }
+            if (tx >= 40 && tx < 746 && ty >= 140 && ty < 620) {
+                int r = (ty - 140) / row_h;
+                int ry = 140 + r * row_h;
+                int idx = scroll + r;
+                if (r >= 0 && r < rows && ty <= ry + row_tile_h && idx >= 0 && idx < n_vis) {
+                    if (idx == sel) activate = 1;
+                    else sel = idx;
+                }
+            }
+            if (touch_tapped(&ts, 812, 214, 418, 58) && n_vis > 0) activate = 1;
+            if (touch_tapped(&ts, 812, 286, 203, 44)) req_mods = 1;
+            if (touch_tapped(&ts, 1027, 286, 203, 44)) req_fabric = 1;
+            if (touch_tapped(&ts, 812, 342, 203, 44)) req_settings = 1;
+            if (touch_tapped(&ts, 1027, 342, 203, 44)) req_logs = 1;
+            if (touch_tapped(&ts, 812, 404, 418, 48)) req_user = 1;
+            if (touch_tapped(&ts, 812, 460, 418, 48)) req_ram_next = 1;
+            if (touch_tapped(&ts, 812, 516, 418, 48)) req_res_next = 1;
+            if (touch_tapped(&ts, 1130, 583, 86, 26)) req_sens_next = 1;
+            else if (touch_tapped(&ts, 812, 572, 418, 48)) req_gyro_toggle = 1;
+        }
+
+        if (down & HidNpadButton_B) req_logs = 1;
         if (down & HidNpadButton_L) {
-            cfg.filter = (cfg.filter + 3) % 4;
-            rebuild_filter(&sel); scroll = 0; save_cfg();
+            cfg.filter = (cfg.filter + FILTER_COUNT - 1) % FILTER_COUNT;
+            rebuild_filter(&sel);
+            scroll = 0;
+            save_cfg();
         }
-        if (down & HidNpadButton_ZL) {
-            open_mod_manager(n_vis > 0 ? all_vers[vis_idx[sel]].id : cfg.selected_ver);
-        }
+        if (down & HidNpadButton_ZL) req_mods = 1;
         if (down & HidNpadButton_R) {
-            cfg.filter = (cfg.filter + 1) % 4;
-            rebuild_filter(&sel); scroll = 0; save_cfg();
-        }
-        if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) {
-            if (sel + 1 < n_vis) sel++;
-        }
-        if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) {
-            if (sel > 0) sel--;
-        }
-        if (down & HidNpadButton_X) edit_username_kbd();
-        if (down & HidNpadButton_Y) {
-            cfg.gyro_enabled = !cfg.gyro_enabled;
+            cfg.filter = (cfg.filter + 1) % FILTER_COUNT;
+            rebuild_filter(&sel);
+            scroll = 0;
             save_cfg();
         }
-        if (down & HidNpadButton_Right) {
-            int k = 0; while (k < 6 && sens_steps[k] <= cfg.gyro_sens + 0.05f) k++;
-            cfg.gyro_sens = sens_steps[k % 7];
-            save_cfg();
+        if (down & HidNpadButton_X) req_user = 1;
+        if (down & HidNpadButton_Y) req_settings = 1;
+        if (down & HidNpadButton_Right) req_sens_next = 1;
+        if (down & HidNpadButton_Left) req_ram_next = 1;
+        if (down & HidNpadButton_StickL) req_res_next = 1;
+        if (down & HidNpadButton_ZR) req_fabric = 1;
+        if ((down & (HidNpadButton_A | HidNpadButton_Plus)) && n_vis > 0) activate = 1;
+
+        if (do_dn && sel + 1 < n_vis) sel++;
+        if (do_up && sel > 0) sel--;
+        if (down & HidNpadButton_StickRUp) { sel -= 10; if (sel < 0) sel = 0; }
+        if (down & HidNpadButton_StickRDown) { sel += 10; if (sel >= n_vis) sel = n_vis > 0 ? n_vis - 1 : 0; }
+
+        int max_scroll = n_vis > rows ? n_vis - rows : 0;
+        if (!ts.active) drag_accum = 0;
+        if (ts.active && ts.dragging && pt_in(ts.down_x, ts.down_y, 28, 128, 744, 522)) {
+            drag_accum += ts.drag_dy;
+            while (drag_accum <= -row_h) {
+                drag_accum += row_h;
+                if (scroll < max_scroll) scroll++;
+            }
+            while (drag_accum >= row_h) {
+                drag_accum -= row_h;
+                if (scroll > 0) scroll--;
+            }
+            if (scroll < 0) scroll = 0;
+            if (scroll > max_scroll) scroll = max_scroll;
+            if (n_vis > 0) {
+                if (sel < scroll) sel = scroll;
+                if (sel >= scroll + rows) sel = scroll + rows - 1;
+                if (sel >= n_vis) sel = n_vis - 1;
+            }
+            dirty = 1;
         }
-        if (down & HidNpadButton_Left) {
+
+        if (down & HidNpadButton_StickR) {
+            int rc = apply_cpu_profile();
+            snprintf(status_msg, sizeof status_msg, "%s", rc == 0
+                     ? "CPU preset applied. You can adjust the distances in Minecraft."
+                     : "Could not apply CPU preset. Check options.txt and SD card space.");
+        }
+
+        if (req_logs) { open_log_viewer(0); dirty = 1; }
+        if (req_mods) {
+            const char *mid = (n_vis > 0 && sel >= 0 && sel < n_vis) ? all_vers[vis_idx[sel]].id : cfg.selected_ver;
+            open_mod_manager(mid);
+            dirty = 1;
+        }
+        if (req_settings) {
+            open_settings_modal(nifm_ok);
+            rebuild_filter(&sel);
+            online = is_online(nifm_ok);
+            dirty = 1;
+        }
+        if (req_user) { edit_username_kbd(); dirty = 1; }
+        if (req_ram_next) {
             int k = 0; while (k < 6 && ram_steps[k] <= cfg.ram_mb) k++;
             cfg.ram_mb = ram_steps[k % 6];
+            apply_runtime_cfg();
             save_cfg();
         }
-        if ((down & HidNpadButton_ZR) && n_vis > 0) {
+        if (req_sens_next) {
+            int k = 0; while (k < 7 && sens_steps[k] <= cfg.gyro_sens + 0.05f) k++;
+            cfg.gyro_sens = sens_steps[k % 7];
+            apply_runtime_cfg();
+            save_cfg();
+        }
+        if (req_res_next) {
+            cfg.video_mode = (cfg.video_mode + 1) % (int)(sizeof game_heights / sizeof game_heights[0]);
+            apply_runtime_cfg();
+            save_cfg();
+        }
+        if (req_gyro_toggle) {
+            cfg.gyro_enabled = !cfg.gyro_enabled;
+            apply_runtime_cfg();
+            save_cfg();
+        }
+        if (req_fabric && n_vis > 0) {
             McVer *v = &all_vers[vis_idx[sel]];
             char fid[64] = "", err[256] = "";
             if (install_fabric_for_version(v, fid, sizeof fid, err, sizeof err) == 0) {
@@ -1594,12 +3789,12 @@ int lx_launcher_run(char **out_argv, int max_args) {
                 save_cfg();
                 scan_installed_versions();
                 rebuild_filter(&sel);
-                snprintf(status_msg, sizeof status_msg, "Installed %s! Press [A] to Download & Play.", fid);
+                snprintf(status_msg, sizeof status_msg, "Installed %s! Tap PLAY or press [A].", fid);
             } else {
                 snprintf(status_msg, sizeof status_msg, "Fabric error: %s", err);
             }
         }
-        if ((down & (HidNpadButton_A | HidNpadButton_Plus)) && n_vis > 0) {
+        if (activate && n_vis > 0) {
             McVer *v = &all_vers[vis_idx[sel]];
             snprintf(cfg.selected_ver, sizeof cfg.selected_ver, "%s", v->id);
             save_cfg();
@@ -1614,88 +3809,191 @@ int lx_launcher_run(char **out_argv, int max_args) {
             rebuild_filter(&sel);
         }
 
-        const int rows = 11;
-        if (sel < scroll) scroll = sel;
-        if (sel >= scroll + rows) scroll = sel - rows + 1;
+        if (n_vis <= 0) {
+            sel = 0;
+            scroll = 0;
+        } else {
+            if (sel < 0) sel = 0;
+            if (sel >= n_vis) sel = n_vis - 1;
+            max_scroll = n_vis > rows ? n_vis - rows : 0;
+            if (scroll < 0) scroll = 0;
+            if (scroll > max_scroll) scroll = max_scroll;
+            if (sel < scroll) scroll = sel;
+            if (sel >= scroll + rows) scroll = sel - rows + 1;
+        }
 
-        SDL_SetRenderDrawColor(sdl_ren, 15, 18, 25, 255);
+        SDL_SetRenderDrawColor(sdl_ren, RGB_BG, 255);
         SDL_RenderClear(sdl_ren);
 
-        SDL_Color white = { 242, 246, 252, 255 };
-        SDL_Color green = { 74, 222, 128, 255 };
-        SDL_Color muted = { 148, 163, 184, 255 };
-        SDL_Color amber = { 251, 191, 36, 255 };
-        SDL_Color red   = { 248, 113, 113, 255 };
+        // Header chrome
+        draw_rect(0, 0, 1280, 66, RGB_CHROME, 255);
+        draw_rect(0, 66, 1280, 1, RGB_LINE, 255);
+        draw_mc_icon(28, 15, 36);
+        draw_text(f_big, "MINECRAFT", 76, 16, UI_EMERALD);
+        int hx = 76 + text_width(f_big, "MINECRAFT") + 10;
+        draw_text(f_med, "HORIZON NX", hx, 21, UI_WHITE);
+        hx += text_width(f_med, "HORIZON NX") + 14;
+        draw_pill(f_sm, "OpenJDK 25 JIT", hx, 21, 26, RGB_SKY_BG, UI_SKY);
 
-        // Header
-        draw_rect(0, 0, 1280, 74, 22, 27, 38, 255);
-        draw_text(f_big, "MINECRAFT // HORIZON NX", 36, 20, green);
-        draw_text(f_sm, "OpenJDK 25 Server JIT  |  Cortex-A57  |  6-Axis Gyro Aim", 450, 28, muted);
-        if (psm_ok) {
-            char bat_str[32];
-            snprintf(bat_str, sizeof bat_str, "BAT %u%%%s", (unsigned)bat_pct,
-                     chg_type != PsmChargerType_Unconnected ? " CHG" : "");
-            SDL_Color bc = (chg_type != PsmChargerType_Unconnected) ? green : (bat_pct <= 20 ? red : white);
-            draw_text(f_med, bat_str, 1095, 24, bc);
-        }
+        draw_pill(f_sm, online ? "ONLINE" : "OFFLINE", 790, 21, 24,
+                  online ? 20 : 69, online ? 83 : 26, online ? 45 : 3,
+                  online ? UI_EMERALD : UI_AMBER);
+        if (psm_ok) draw_battery_widget(896, 23, bat_pct, chg_type);
+        draw_btn(1028, 15, 120, 36, "Logs [B]", 4, touch_pressed(&ts, 1028, 15, 120, 36));
+        draw_btn(1156, 15, 96, 36, "Quit [-]", 4, touch_pressed(&ts, 1156, 15, 96, 36));
 
         // Filter tabs
-        for (int t = 0; t < 4; t++) {
-            int tx = 36 + t * 200;
-            if (t == cfg.filter) draw_rect(tx, 90, 188, 36, 38, 88, 60, 255);
-            else draw_rect(tx, 90, 188, 36, 26, 31, 42, 255);
-            draw_outline(tx, 90, 188, 36, t == cfg.filter ? 74 : 52, t == cfg.filter ? 222 : 62, t == cfg.filter ? 128 : 80, 255);
-            draw_text(f_sm, filter_names[t], tx + 16, 99, t == cfg.filter ? white : muted);
+        for (int t = 0; t < FILTER_COUNT; t++) {
+            int bx = 28 + t * 246;
+            int pr = touch_pressed(&ts, bx, 78, 236, 38);
+            if (t == cfg.filter) {
+                draw_rrect(bx, 78, 236, 38, 12, RGB_SEL_FILL, 255);
+                draw_rrect_outline(bx, 78, 236, 38, 12, RGB_SEL_BORDER, 255);
+            } else {
+                draw_rrect(bx, 78, 236, 38, 12, pr ? 38 : 28, pr ? 53 : 39, pr ? 80 : 59, 255);
+                draw_rrect_outline(bx, 78, 236, 38, 12, RGB_BORDER, 255);
+            }
+            draw_text_centered(f_sm, filter_names[t], bx, 78, 236, 38, t == cfg.filter ? UI_BRIGHT_EMERALD : UI_MUTED);
         }
 
-        // Version list
-        draw_rect(36, 138, 760, 496, 22, 26, 36, 255);
-        draw_outline(36, 138, 760, 496, 46, 56, 74, 255);
+        // Left version list card
+        draw_rrect(28, 128, 744, 522, 16, RGB_CARD, 255);
+        draw_rrect_outline(28, 128, 744, 522, 16, RGB_BORDER, 255);
+        if (n_vis == 0) {
+            draw_text_clipped(f_med, "No versions match this filter.", 52, 166, 696, UI_MUTED);
+        }
         for (int r = 0; r < rows && scroll + r < n_vis; r++) {
             int idx = vis_idx[scroll + r];
             McVer *v = &all_vers[idx];
-            int ry = 148 + r * 43;
+            int ry = 140 + r * row_h;
             int is_sel = (scroll + r == sel);
             if (is_sel) {
-                draw_rect(46, ry, 740, 38, 36, 62, 50, 255);
-                draw_outline(46, ry, 740, 38, 74, 222, 128, 255);
+                draw_rrect(40, ry, 706, row_tile_h, 10, RGB_SEL_FILL, 255);
+                draw_rrect_outline(40, ry, 706, row_tile_h, 10, RGB_SEL_BORDER, 255);
+                draw_rrect(40, ry + 5, 4, row_tile_h - 10, 2, RGB_SEL_ACCENT, 255);
             }
-            draw_text(f_med, v->id, 62, ry + 7, is_sel ? white : muted);
-            draw_text(f_sm, v->type, 360, ry + 10, !strcmp(v->type, "release") ? green : amber);
-            draw_text(f_sm, v->installed ? "INSTALLED" : "DOWNLOAD", 640, ry + 10, v->installed ? green : muted);
+            draw_text_clipped(f_med, v->id, 54, ry + 9, 310, is_sel ? UI_WHITE : UI_TEXT);
+            const char *tp;
+            Uint8 tr, tg, tb;
+            SDL_Color tfg;
+            if (!strcmp(v->id, "1.5.2")) {
+                tp = "CLASSIC"; tr = 69; tg = 26; tb = 3; tfg = UI_AMBER;
+            } else if (!strncmp(v->id, "fabric-", 7)) {
+                tp = "FABRIC"; tr = 12; tg = 74; tb = 110; tfg = UI_SKY;
+            } else if (!strcmp(v->type, "release")) {
+                tp = "RELEASE"; tr = 20; tg = 83; tb = 45; tfg = UI_EMERALD;
+            } else if (!strcmp(v->type, "snapshot")) {
+                tp = "SNAPSHOT"; tr = 69; tg = 26; tb = 3; tfg = UI_AMBER;
+            } else if (!strcmp(v->type, "local") || !strcmp(v->type, "custom")) {
+                tp = "LOCAL"; tr = 30; tg = 41; tb = 59; tfg = UI_MUTED;
+            } else {
+                tp = "CLASSIC"; tr = 69; tg = 26; tb = 3; tfg = UI_AMBER;
+            }
+            draw_pill(f_sm, tp, 374, ry + 9, 24, tr, tg, tb, tfg);
+            const char *st = v->installed ? "INSTALLED" : "DOWNLOAD";
+            int sw = text_width(f_sm, st) + 18;
+            draw_pill(f_sm, st, 746 - 12 - sw, ry + 9, 24,
+                      v->installed ? 20 : 30, v->installed ? 83 : 41, v->installed ? 45 : 59,
+                      v->installed ? UI_EMERALD : UI_MUTED);
+        }
+        draw_scrollbar(758, 140, 480, scroll, rows, n_vis);
+
+        // Right hero launch & tuning card
+        draw_rrect(790, 128, 462, 522, 16, RGB_CARD, 255);
+        draw_rrect_outline(790, 128, 462, 522, 16, RGB_BORDER, 255);
+        draw_text(f_sm, "SELECTED VERSION", 812, 140, UI_MUTED);
+        int has_sel = n_vis > 0 && sel >= 0 && sel < n_vis;
+        const char *sel_id = has_sel ? all_vers[vis_idx[sel]].id : "(none)";
+        int sel_installed = has_sel ? all_vers[vis_idx[sel]].installed : 0;
+        const char *sel_pill = !has_sel ? "NO VERSION" : (sel_installed ? "INSTALLED" : "DOWNLOAD");
+        int sel_pw = text_width(f_sm, sel_pill) + 18;
+        int sel_px = 1230 - sel_pw;
+        draw_text_clipped(f_big, sel_id, 812, 158, sel_px - 812 - 10, UI_WHITE);
+        draw_pill(f_sm, sel_pill, sel_px, 162, 24,
+                  !has_sel ? 30 : (sel_installed ? 20 : 30),
+                  !has_sel ? 41 : (sel_installed ? 83 : 41),
+                  !has_sel ? 59 : (sel_installed ? 45 : 59),
+                  !has_sel ? UI_MUTED : (sel_installed ? UI_EMERALD : UI_MUTED));
+
+        if (has_sel) draw_btn(812, 214, 418, 58, sel_installed ? "PLAY  [A]" : "DOWNLOAD & PLAY  [A]",
+                              1, touch_pressed(&ts, 812, 214, 418, 58));
+        else draw_btn(812, 214, 418, 58, "NO VERSION SELECTED", 4, 0);
+
+        draw_btn(812, 286, 203, 44, "Mods & Shaders [ZL]", 2, touch_pressed(&ts, 812, 286, 203, 44));
+        draw_btn(1027, 286, 203, 44, "Install Fabric [ZR]", 0, touch_pressed(&ts, 1027, 286, 203, 44));
+        draw_btn(812, 342, 203, 44, "Settings [Y]", 0, touch_pressed(&ts, 812, 342, 203, 44));
+        draw_btn(1027, 342, 203, 44, "Crash / Logs [B]", 0, touch_pressed(&ts, 1027, 342, 203, 44));
+
+        // Quick tuning tiles (all tappable)
+        int t1p = touch_pressed(&ts, 812, 404, 418, 48);
+        draw_rrect(812, 404, 418, 48, 10, t1p ? 38 : 28, t1p ? 53 : 39, t1p ? 80 : 59, 255);
+        draw_rrect_outline(812, 404, 418, 48, 10, RGB_BORDER, 255);
+        draw_text(f_sm, "Player [X]", 826, 419, UI_MUTED);
+        draw_text_clipped(f_med, cfg.username, 958, 415, 258, UI_WHITE);
+
+        int t2p = touch_pressed(&ts, 812, 460, 418, 48);
+        draw_rrect(812, 460, 418, 48, 10, t2p ? 38 : 28, t2p ? 53 : 39, t2p ? 80 : 59, 255);
+        draw_rrect_outline(812, 460, 418, 48, 10, RGB_BORDER, 255);
+        draw_text(f_sm, "JVM RAM [<]", 826, 475, UI_MUTED);
+        {
+            char ram[32];
+            snprintf(ram, sizeof ram, "%d MiB", cfg.ram_mb);
+            draw_text_clipped(f_med, ram, 958, 471, 258, UI_WHITE);
         }
 
-        // Right settings panel
-        draw_rect(816, 138, 428, 496, 22, 26, 36, 255);
-        draw_outline(816, 138, 428, 496, 46, 56, 74, 255);
-        draw_text(f_med, "Launch Profile & Tuning", 838, 156, white);
-        char line[128];
-        snprintf(line, sizeof line, "Player [X]:  %s", cfg.username);
-        draw_text(f_med, line, 838, 210, white);
-        snprintf(line, sizeof line, "RAM [D-Left]:  %d MiB", cfg.ram_mb);
-        draw_text(f_med, line, 838, 256, white);
-        snprintf(line, sizeof line, "Gyro Aim [Y]:  %s", cfg.gyro_enabled ? "ON" : "OFF");
-        draw_text(f_med, line, 838, 302, cfg.gyro_enabled ? green : amber);
-        snprintf(line, sizeof line, "Gyro Sens [D-Right]:  %.1fx", cfg.gyro_sens);
-        draw_text(f_med, line, 838, 348, white);
+        int t3p = touch_pressed(&ts, 812, 516, 418, 48);
+        draw_rrect(812, 516, 418, 48, 10, t3p ? 38 : 28, t3p ? 53 : 39, t3p ? 80 : 59, 255);
+        draw_rrect_outline(812, 516, 418, 48, 10, RGB_BORDER, 255);
+        draw_text(f_sm, "Resolution [L3]", 826, 531, UI_MUTED);
+        {
+            char res[32];
+            if (game_heights[cfg.video_mode] == 0) snprintf(res, sizeof res, "Auto");
+            else snprintf(res, sizeof res, "%dp", game_heights[cfg.video_mode]);
+            draw_text_clipped(f_med, res, 958, 527, 258, UI_WHITE);
+        }
 
-        draw_text(f_sm, "Switch Controls (In-Game):", 838, 412, green);
-        draw_text(f_sm, "Sticks: Move & Look + Gyro Fine Aim", 838, 440, muted);
-        draw_text(f_sm, "ZR/ZL: Mine/Use   A: Jump   B: Sneak", 838, 466, muted);
-        draw_text(f_sm, "X: Inventory  Y: Drop  L/R: Hotbar", 838, 492, muted);
-        draw_text(f_sm, "+: Pause   -: F3   Down+Minus: Gyro", 838, 518, muted);
-        draw_text(f_sm, "Minus+Plus: Switch Keyboard", 838, 544, muted);
+        int t4p = touch_pressed(&ts, 812, 572, 418, 48);
+        draw_rrect(812, 572, 418, 48, 10, t4p ? 38 : 28, t4p ? 53 : 39, t4p ? 80 : 59, 255);
+        draw_rrect_outline(812, 572, 418, 48, 10, RGB_BORDER, 255);
+        draw_text(f_sm, "Gyro Aim", 826, 587, UI_MUTED);
+        {
+            draw_text_clipped(f_med, cfg.gyro_enabled ? "ON" : "OFF", 952, 583, 170,
+                              cfg.gyro_enabled ? UI_EMERALD : UI_AMBER);
+            int bp = touch_pressed(&ts, 1130, 583, 86, 26);
+            draw_rrect(1130, 583, 86, 26, 13, bp ? 7 : 12, bp ? 89 : 74, bp ? 133 : 110, 255);
+            draw_rrect_outline(1130, 583, 86, 26, 13, RGB_SKY_FG, 255);
+            char sens[16];
+            snprintf(sens, sizeof sens, "%.1fx", cfg.gyro_sens);
+            draw_text_centered(f_sm, sens, 1130, 583, 86, 26, UI_WHITE);
+        }
 
-        // Footer
-        draw_rect(0, 650, 1280, 70, 22, 27, 38, 255);
-        draw_text(f_sm, status_msg, 36, 660, amber);
-        draw_text(f_sm, "[A] Play  [ZL] Mods  [ZR] Fabric  [B] Logs  [L/R] Filter  [X] User  [Y] Gyro  [-] Quit", 36, 686, white);
+        // Compact footer chrome
+        draw_rect(0, 662, 1280, 58, RGB_CHROME, 255);
+        draw_rect(0, 662, 1280, 1, RGB_LINE, 255);
+        SDL_Color scol = UI_AMBER;
+        if (!strncmp(status_msg, "Ready", 5) || !strncmp(status_msg, "Installed", 9) ||
+            !strncmp(status_msg, "CPU preset applied", 18) || !strncmp(status_msg, "Disabled", 8) ||
+            !strncmp(status_msg, "Enabled", 7))
+            scol = UI_EMERALD;
+        draw_text_clipped(f_sm, status_msg, 28, 681, 780, scol);
+        const char *hint = "[A] Play  [ZL] Mods  [Y] Settings  [B] Logs  Touch & Swipe";
+        int hwid = text_width(f_sm, hint);
+        int hint_x = 1252 - hwid;
+        if (hint_x < 820) hint_x = 820;
+        draw_text_clipped(f_sm, hint, hint_x, 681, 1252 - hint_x, UI_MUTED);
 
         SDL_RenderPresent(sdl_ren);
+        dirty = 0;
     }
 
-    lx_gyro_enabled = cfg.gyro_enabled;
-    lx_gyro_sens = cfg.gyro_sens;
+    apply_runtime_cfg();
+
+    free(all_vers);
+    all_vers = NULL;
+    n_all_vers = cap_all_vers = 0;
+    free(vis_idx);
+    vis_idx = NULL;
+    n_vis = 0;
 
     if (f_big) TTF_CloseFont(f_big);
     if (f_med) TTF_CloseFont(f_med);
@@ -1706,7 +4004,7 @@ int lx_launcher_run(char **out_argv, int max_args) {
     SDL_Quit();
     if (g_dl_curl) { curl_easy_cleanup(g_dl_curl); g_dl_curl = NULL; }
     curl_global_cleanup();
+    if (nifm_ok) nifmExit();
     if (psm_ok) psmExit();
-    socketExit();
     return launched_n;
 }

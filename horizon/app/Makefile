@@ -91,7 +91,7 @@ export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
-BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*))) legacy152.bin
 
 #---------------------------------------------------------------------------------
 # use CXX for linking C++ projects, CC for standard C
@@ -211,6 +211,11 @@ endif
 $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
+
+LEGACY_SRC := $(TOPDIR)/../legacy
+legacy152.bin: $(LEGACY_SRC)/build.sh $(shell find $(LEGACY_SRC)/src -name '*.java')
+	@echo "Building Minecraft 1.5.2 compatibility jar"
+	@$(LEGACY_SRC)/build.sh $@
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data

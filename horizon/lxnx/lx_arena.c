@@ -24,23 +24,70 @@ int lx_arena_init(size_t size) {
     if (!base) return 0;
     npages = size / APG; hint = 0;
     used = calloc((npages + 63) / 64, 8);
+    if (!used) {
+        free((void *)base);
+        base = 0;
+        return 0;
+    }
     return 1;
 }
 
 int lx_arena_owns(uintptr_t p) { return base && p >= base && p < base + npages * APG; }
 
+// first busy page at or after i, before limit (skips full busy words in O(1))
+static size_t next_busy(size_t i, size_t limit) {
+    while (i < limit) {
+        unsigned off = i & 63;
+        uint64_t w = used[i >> 6] & ~((1ull << off) - 1);
+        if (w) {
+            size_t j = (i & ~(size_t)63) + __builtin_ctzll(w);
+            return j < limit ? j : limit;
+        }
+        i = (i | 63) + 1;
+    }
+    return limit;
+}
+// first free page at or after i, before limit (skips full free words in O(1))
+static size_t next_free(size_t i, size_t limit) {
+    while (i < limit) {
+        unsigned off = i & 63;
+        uint64_t w = used[i >> 6] | ((1ull << off) - 1);
+        uint64_t f = ~w;
+        if (f) {
+            size_t j = (i & ~(size_t)63) + __builtin_ctzll(f);
+            return j < limit ? j : limit;
+        }
+        i = (i | 63) + 1;
+    }
+    return limit;
+}
+
 // first fit at a multiple of align (a power of two, <= 2 MiB, so relative to base works), starting at a rolling hint
 void *lx_arena_alloc(size_t len, size_t align) {
-    if (!base) return NULL;
+    if (!base || !len) return NULL;
     size_t n = (len + APG - 1) / APG, step = align > APG ? align / APG : 1;
     for (int pass = 0; pass < 2; pass++) {
         size_t i = pass ? 0 : (hint + step - 1) / step * step, end = pass ? hint + n : npages;
         if (end > npages) end = npages;
-        while (i + n <= end) {
-            size_t k = 0;
-            while (k < n && !busy(i + k)) k++;
-            if (k == n) { mark(i, n, 1); hint = i + n; return (void *)(base + i * APG); }
-            i = (i + k + 1 + step - 1) / step * step;   // past the busy page, back on the alignment grid
+        if (step == 1) {
+            while (i + n <= end) {
+                i = next_free(i, end - n + 1);
+                if (i + n > end) break;
+                size_t busy_at = next_busy(i, i + n);
+                if (busy_at == i + n) { mark(i, n, 1); hint = i + n; return (void *)(base + i * APG); }
+                i = busy_at + 1;   // past the busy page
+            }
+        } else {
+            while (i + n <= end) {
+                if (busy(i)) {
+                    size_t j = next_free(i, end - n + 1);
+                    i = (j + step - 1) / step * step;
+                    continue;
+                }
+                size_t busy_at = next_busy(i, i + n);
+                if (busy_at == i + n) { mark(i, n, 1); hint = i + n; return (void *)(base + i * APG); }
+                i = (busy_at + 1 + step - 1) / step * step;   // past the busy page, back on the alignment grid
+            }
         }
     }
     return NULL;

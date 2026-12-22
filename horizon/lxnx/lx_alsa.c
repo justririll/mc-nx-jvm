@@ -24,10 +24,19 @@ typedef struct {
 } Pcm;
 
 static int audio_up;
+int lx_audio_enabled = 1;
+
+// Raise the calling (mixer) thread to the audio priority once, on first open/write.
+static void mark_audio_thread(void) {
+    static __thread int marked;
+    if (!marked) { marked = 1; lx_mark_audio_thread(); }
+}
 
 static int open_pcm(Pcm **out, const char *name, int stream, int mode) {
     (void)name;
     if (stream != 0) return -LX_ENOENT;   // playback only (no capture device)
+    if (!lx_audio_enabled) return -LX_ENOENT;
+    mark_audio_thread();
     FILE *off = fopen(LX_ROOT "/noaudio", "r");   // debug switch: no output device at all
     if (off) {
         fclose(off); lx_logf("alsa: disabled by noaudio\n");
@@ -73,6 +82,7 @@ static void reclaim(Pcm *p, int wait) {
 }
 
 static long writei(Pcm *p, const void *buf, unsigned long frames) {
+    mark_audio_thread();
     unsigned long done = 0;
     u64 stall = 0;
     while (done < frames) {

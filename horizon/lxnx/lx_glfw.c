@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include "lx.h"
@@ -20,6 +22,8 @@ enum {
 };
 
 static int W = 1280, H = 720;
+int lx_game_height = 720;
+static GLFWvidmode mode = { 1280, 720, 8, 8, 8, 60 };
 static double mouse_x, mouse_y;
 static int cursor_mode = GLFW_CURSOR_NORMAL;
 static int size_sent, fbsize_sent;
@@ -48,6 +52,28 @@ static int padkbm = 1;   // controller -> KBM+Gyro (default ON for Minecraft; sd
 int lx_padkbm_enabled = 1;
 int lx_gyro_enabled = 1;
 float lx_gyro_sens = 2.0f;
+int lx_glthread_enabled;
+int lx_gyro_invert_y;
+int lx_padkbm_mode;      // 0 = Auto, 1 = Force On, 2 = Force Off
+int lx_padpos_enabled;   // 0 = Nintendo labels, 1 = Xbox positional
+int lx_vsync_mode;       // 0 = Game Default, 1 = Force OFF, 2 = Force 60Hz, 3 = Half 30Hz
+int lx_dxt_mode;         // 0 = Auto, 1 = Always On, 2 = Off
+int lx_dxt_auto_enabled = 1;
+
+static int vsync_effective_interval(int requested) {
+    switch (lx_vsync_mode) {
+    case 1: return 0;
+    case 2: return 1;
+    case 3: return 2;
+    default: return requested;
+    }
+}
+
+static int gldebug = -1;
+static int gl_debug_enabled(void) {
+    if (gldebug < 0) gldebug = access(LX_ROOT "/gldebug", F_OK) == 0;
+    return gldebug;
+}
 
 static HidSixAxisSensorHandle gyro_hh, gyro_pro, gyro_dual[2];
 static int gyro_ready;
@@ -67,7 +93,7 @@ static void init_gyro_sensors(void) {
 static int glfwInit(void) {
     if (inited) return 1;
     padConfigureInput(4, HidNpadStyleSet_NpadStandard);   // NPADS
-    padkbm = lx_padkbm_enabled;
+    padkbm = lx_padkbm_mode == 1 ? 1 : lx_padkbm_mode == 2 ? 0 : lx_padkbm_enabled;
     FILE *npk = fopen(LX_ROOT "/nopadkbm", "r");
     if (npk) { fclose(npk); padkbm = 0; }
     FILE *pk = fopen(LX_ROOT "/padkbm", "r");
@@ -86,9 +112,32 @@ static void glfwTerminate(void) {
 
 static Win *glfwCreateWindow(int w, int h, const char *title, void *monitor, void *share) {
     (void)w; (void)h; (void)monitor; (void)share;
-    lx_logf("glfw: create window '%s' %dx%d (using %dx%d)\n", title ? title : "", w, h, W, H);
     NWindow *nw = nwindowGetDefault();
-    nwindowSetDimensions(nw, W, H);
+    if (lx_game_height == 0)
+        H = (appletGetOperationMode() == AppletOperationMode_Console) ? 720 : 540;
+    else
+        H = lx_game_height;
+    W = H * 16 / 9;
+    Result rc = nwindowSetDimensions(nw, W, H);
+    if (R_FAILED(rc)) {
+        u32 width, height;
+        if (R_FAILED(nwindowGetDimensions(nw, &width, &height))) return NULL;
+        lx_logf("glfw: could not set %dx%d (%#x), using %ux%u\n", W, H, rc, width, height);
+        W = width;
+        H = height;
+    }
+    mode.width = W;
+    mode.height = H;
+    lx_logf("glfw: create window '%s' %dx%d (using %dx%d)\n", title ? title : "", w, h, W, H);
+    int debug = gl_debug_enabled();
+    mkdir(LX_ROOT "/shader_cache", 0777);
+    setenv("MESA_SHADER_CACHE_DIR", LX_ROOT "/shader_cache", 1);
+    if (!debug) setenv("MESA_NO_ERROR", "1", 0);
+    if (lx_glthread_enabled || access(LX_ROOT "/glthread", F_OK) == 0) {
+        setenv("GALLIUM_THREAD", "1", 1);
+        setenv("mesa_glthread", "true", 1);
+        lx_logf("glfw: Mesa GALLIUM_THREAD/glthread enabled\n");
+    }
     dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (!dpy || !eglInitialize(dpy, NULL, NULL)) { lx_logf("glfw: eglInitialize failed %#x\n", eglGetError()); return NULL; }
     eglBindAPI(EGL_OPENGL_API);
@@ -100,7 +149,14 @@ static Win *glfwCreateWindow(int w, int h, const char *title, void *monitor, voi
     if (!win.surf) { lx_logf("glfw: eglCreateWindowSurface %#x\n", eglGetError()); return NULL; }
     static const EGLint ctxattrs[] = { EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 3,
         EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT, EGL_NONE };
-    win.ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctxattrs);
+    static const EGLint ctxattrs_noerr[] = { EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 3,
+        EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT,
+        0x31B3, EGL_TRUE, EGL_NONE };   // EGL_CONTEXT_OPENGL_NO_ERROR_KHR
+    if (!debug) {
+        win.ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctxattrs_noerr);
+        if (!win.ctx) lx_logf("glfw: 4.3 compat+NO_ERROR refused (%#x), trying plain compat\n", eglGetError());
+    }
+    if (!win.ctx) win.ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctxattrs);
     if (!win.ctx) {  // no explicit compat-profile support: the default desktop context is the highest compat version anyway
         lx_logf("glfw: 4.3 compat context refused (%#x), trying default\n", eglGetError());
         win.ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
@@ -126,9 +182,7 @@ static void gl_debug_cb(unsigned src, unsigned type, unsigned id, unsigned sev, 
 static void gl_debug_on(void) {
     static int done;
     if (done++) return;
-    FILE *f = fopen(LX_ROOT "/gldebug", "r");
-    if (!f) return;
-    fclose(f);
+    if (!gl_debug_enabled()) return;
     void (*enable)(unsigned) = (void *)eglGetProcAddress("glEnable");
     void (*cb)(void *, const void *) = (void *)eglGetProcAddress("glDebugMessageCallback");
     if (!enable || !cb) return;
@@ -141,10 +195,31 @@ static void glfwMakeContextCurrent(Win *w) {
     if (!dpy) return;
     if (!eglMakeCurrent(dpy, w ? w->surf : EGL_NO_SURFACE, w ? w->surf : EGL_NO_SURFACE, w ? w->ctx : EGL_NO_CONTEXT))
         lx_logf("glfw: eglMakeCurrent %#x\n", eglGetError());
-    else if (w) gl_debug_on();
+    else if (w) {
+        lx_mark_render_thread();
+        gl_debug_on();
+        if (lx_vsync_mode >= 1 && lx_vsync_mode <= 3) {
+            int iv = vsync_effective_interval(0);
+            if (!eglSwapInterval(dpy, iv))
+                lx_logf("glfw: initial EGL swap interval %d failed (%#x)\n", iv, eglGetError());
+        }
+    }
 }
 static Win *glfwGetCurrentContext(void) { return current; }
 static int tracing, ntrace;   // defined with the GL tracer below
+static void (*shared_getiv)(unsigned, int *);
+static void (*get_gl_getiv(void))(unsigned, int *) {
+    if (!shared_getiv) shared_getiv = (void *)eglGetProcAddress("glGetIntegerv");
+    return shared_getiv;
+}
+static void cursor_clear_rect(void (*scissor)(int, int, int, int), void (*clear_gl)(unsigned),
+                              int x, int y, int w, int h) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > W) w = W - x;
+    if (y + h > H) h = H - y;
+    if (w > 0 && h > 0) { scissor(x, y, w, h); clear_gl(0x4000); }
+}
 static void draw_menu_cursor(void) {
     if (!padkbm || cursor_mode == GLFW_CURSOR_DISABLED) return;
     static int gl_resolved;
@@ -161,7 +236,7 @@ static void draw_menu_cursor(void) {
     static void (*p_bindfbo)(unsigned, unsigned);
     if (!gl_resolved) {
         gl_resolved = 1;
-        p_getiv      = (void *)eglGetProcAddress("glGetIntegerv");
+        p_getiv      = get_gl_getiv();
         p_getfv      = (void *)eglGetProcAddress("glGetFloatv");
         p_getbv      = (void *)eglGetProcAddress("glGetBooleanv");
         p_isenabled  = (void *)eglGetProcAddress("glIsEnabled");
@@ -190,31 +265,24 @@ static void draw_menu_cursor(void) {
     p_colormask(1, 1, 1, 1);
     if (!prev_scissor) p_enable(0x0C11);
 
-    static const signed char bx[16] = { 0,0,0,0,0,0,0,0,0,0, 0, 0,2,3,3,4 };
-    static const signed char bw[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,5,4,4,3 };
-    static const signed char wx[16] = { 0,0,1,1,1,1,1,1,1,1, 1, 1,3,4,4,0 };
-    static const signed char ww[16] = { 0,0,1,2,3,4,5,6,7,8, 9, 5,3,2,2,0 };
+    double s = H / 720.0;
+    if (s < 0.5) s = 0.5;
     int ix = (int)mouse_x, iy = H - 1 - (int)mouse_y;
+    int len = (int)(10.0 * s + 0.5);
+    if (len < 4) len = 4;
+    int half = (int)(2.0 * s + 0.5);
+    if (half < 1) half = 1;
+    int bw = 2 * len + 1, bh = 2 * half + 1;
+    int core = (int)(3.0 * s + 0.5);
+    if (core < 1) core = 1;
 
     p_clearcolor(0.0f, 0.0f, 0.0f, 1.0f);
-    for (int r = 0; r < 16; r++) {
-        int y = iy - r;
-        if (y < 0 || y >= H) continue;
-        int x0 = ix + bx[r], x1 = x0 + bw[r];
-        if (x0 < 0) x0 = 0;
-        if (x1 > W) x1 = W;
-        if (x1 > x0) { p_scissor(x0, y, x1 - x0, 1); p_clear(0x4000); }
-    }
+    cursor_clear_rect(p_scissor, p_clear, ix - len - 1, iy - half - 1, bw + 2, bh + 2);
+    cursor_clear_rect(p_scissor, p_clear, ix - half - 1, iy - len - 1, bh + 2, bw + 2);
     p_clearcolor(1.0f, 1.0f, 1.0f, 1.0f);
-    for (int r = 0; r < 16; r++) {
-        if (ww[r] <= 0) continue;
-        int y = iy - r;
-        if (y < 0 || y >= H) continue;
-        int x0 = ix + wx[r], x1 = x0 + ww[r];
-        if (x0 < 0) x0 = 0;
-        if (x1 > W) x1 = W;
-        if (x1 > x0) { p_scissor(x0, y, x1 - x0, 1); p_clear(0x4000); }
-    }
+    cursor_clear_rect(p_scissor, p_clear, ix - len, iy - half, bw, bh);
+    cursor_clear_rect(p_scissor, p_clear, ix - half, iy - len, bh, bw);
+    cursor_clear_rect(p_scissor, p_clear, ix - core / 2, iy - core / 2, core, core);
 
     p_clearcolor(prev_cc[0], prev_cc[1], prev_cc[2], prev_cc[3]);
     p_colormask(prev_mask[0], prev_mask[1], prev_mask[2], prev_mask[3]);
@@ -223,18 +291,23 @@ static void draw_menu_cursor(void) {
     if (p_bindfbo && prev_fbo != 0) p_bindfbo(0x8CA9, (unsigned)prev_fbo);
 }
 static void glfwSwapBuffers(Win *w) {
+    if (!dpy || !w) return;
     static unsigned swaps;
-    extern volatile unsigned long lx_frames, lx_frame_max_us; lx_frames++;
-    static u64 last_tick;   // longest frame per stats period: stutter shows up here, not in the average
-    u64 now_tick = armGetSystemTick();
-    if (last_tick) { unsigned long us = armTicksToNs(now_tick - last_tick) / 1000; if (us > lx_frame_max_us) lx_frame_max_us = us; }
-    last_tick = now_tick;
     if (tracing > 0 && (swaps < 5 || swaps % 300 == 0)) lx_logf("glfw: swap %u (%d GL functions traced)\n", swaps, ntrace);
     swaps++;
-    extern volatile u64 lx_last_swap; if (swaps > 30) lx_last_swap = armGetSystemTick();   // armed once frames flow
-    if (dpy && w) { draw_menu_cursor(); eglSwapBuffers(dpy, w->surf); }
+    if (swaps == 30) lx_set_cpu_boost(0);   // boot is done: restore full GPU clocks for gameplay
+    draw_menu_cursor();
+    u64 start = armGetSystemTick();
+    extern volatile u64 lx_last_swap; if (swaps > 30) lx_last_swap = start;   // armed once frames flow
+    eglSwapBuffers(dpy, w->surf);
+    lx_record_swap(start, armGetSystemTick());
 }
-static void glfwSwapInterval(int i) { if (dpy) eglSwapInterval(dpy, i); }
+static void glfwSwapInterval(int i) {
+    if (!dpy) return;
+    int iv = vsync_effective_interval(i);
+    if (eglSwapInterval(dpy, iv)) lx_logf("glfw: EGL swap interval %d requested\n", iv);
+    else lx_logf("glfw: EGL swap interval %d failed (%#x)\n", iv, eglGetError());
+}
 // GL tracing (debug; on when sdmc:/pz/gltrace exists): every GL function handed out goes through a stub in lx_gltrace.s
 // and its first call is logged, so a silent kill still shows the last new GL entry point the game reached.
 #define NTRACE 4096
@@ -261,39 +334,69 @@ typedef unsigned int GLenum_; typedef int GLint_; typedef int GLsizei_;
 static void (*real_teximage2d)(GLenum_, GLint_, GLint_, GLsizei_, GLsizei_, GLint_, GLenum_, GLenum_, const void *);
 static void (*real_compressed2d)(GLenum_, GLint_, GLenum_, GLsizei_, GLsizei_, GLint_, GLsizei_, const void *);
 static volatile unsigned long tex_raw, tex_dxt, tex_count;
+typedef struct { unsigned tex; GLsizei_ w, h; GLint_ dxt_fmt; } DxtSlot;
+static DxtSlot dxt_slots[32];
+static unsigned dxt_next;
+static DxtSlot *dxt_find(unsigned tex) {
+    for (int i = 0; i < 32; i++)
+        if (dxt_slots[i].tex == tex && dxt_slots[i].dxt_fmt) return &dxt_slots[i];
+    return NULL;
+}
+static DxtSlot *dxt_alloc(unsigned tex) {
+    DxtSlot *slot = dxt_find(tex);
+    if (!slot) {
+        slot = &dxt_slots[dxt_next++ & 31];
+        memset(slot, 0, sizeof *slot);
+        slot->tex = tex;
+    }
+    return slot;
+}
 static void teximage2d(GLenum_ t, GLint_ lvl, GLint_ ifmt, GLsizei_ w, GLsizei_ h, GLint_ b, GLenum_ fmt, GLenum_ ty, const void *px) {
     static int seen[16], nseen;   // debug: each internal format once
-    static GLsizei_ last_dxt_w = 0, last_dxt_h = 0;
     int k = 0; while (k < nseen && seen[k] != ifmt) k++;
     if (k == nseen && nseen < 16) { seen[nseen++] = ifmt; lx_logf("gl: glTexImage2D internal format %#x (%dx%d)\n", ifmt, w, h); }
     // PZ's "texture compression" asks for generic GL_COMPRESSED_RGB(A), which Mesa stores uncompressed; name the S3TC
-    // format instead so the driver really compresses (4x smaller for DXT5) - textures are most of the memory here
+    // format instead so the driver really compresses - textures are most of the memory here
+    int auto_dxt = lx_dxt_mode == 1 ? 1 : lx_dxt_mode == 2 ? 0 : lx_dxt_auto_enabled;
     if (ifmt == 0x84EE) ifmt = 0x83F3;        // GL_COMPRESSED_RGBA -> COMPRESSED_RGBA_S3TC_DXT5
     else if (ifmt == 0x84ED) ifmt = 0x83F0;   // GL_COMPRESSED_RGB -> COMPRESSED_RGB_S3TC_DXT1
-    else if (t == 0x0DE1 && px != NULL && (ifmt == 0x8058 || ifmt == 0x1908) && fmt == 0x1908 && ty == 0x1401) {
-        // Safely compress large static full RGBA8 2D textures (+ matching mip levels) to DXT5 (~4x VRAM savings).
-        // Skip px==NULL (FBOs and dynamic glTexSubImage2D block/font atlases) and small/non-multiple-of-4 uploads.
-        if (lvl == 0) {
-            if (w >= 64 && h >= 64 && (w & 3) == 0 && (h & 3) == 0) {
-                ifmt = 0x83F3;
-                last_dxt_w = w;
-                last_dxt_h = h;
-            } else {
-                last_dxt_w = 0;
-                last_dxt_h = 0;
+    else if (auto_dxt && t == 0x0DE1) {
+        int pbo = 0, bound_tex = 0;
+        void (*getiv)(unsigned, int *) = get_gl_getiv();
+        if (getiv) { getiv(0x88EF, &pbo); getiv(0x8069, &bound_tex); }
+        if (pbo != 0) {
+            if (lvl == 0) {
+                DxtSlot *old = dxt_find((unsigned)bound_tex);
+                if (old) { old->w = old->h = 0; old->dxt_fmt = 0; }
             }
-        } else if (last_dxt_w > 0) {
-            GLsizei_ ew = last_dxt_w >> lvl; if (ew < 1) ew = 1;
-            GLsizei_ eh = last_dxt_h >> lvl; if (eh < 1) eh = 1;
-            if (w == ew && h == eh) ifmt = 0x83F3;
+        } else if (lvl == 0) {
+            // Safely compress large static 2D uploads (+ matching mip levels): RGBA8 -> DXT5, opaque RGB8 -> DXT1.
+            int big = px != NULL && w >= 64 && h >= 64 && (w & 3) == 0 && (h & 3) == 0;
+            int rgba = big && (ifmt == 0x8058 || ifmt == 0x1908) && fmt == 0x1908 && ty == 0x1401;
+            int rgb = big && (ifmt == 0x1907 || ifmt == 0x8051) && fmt == 0x1907 && ty == 0x1401;
+            if (rgba || rgb) {
+                ifmt = rgb ? 0x83F0 : 0x83F3;
+                DxtSlot *slot = dxt_alloc((unsigned)bound_tex);
+                slot->w = w; slot->h = h; slot->dxt_fmt = ifmt;
+            } else {
+                DxtSlot *old = dxt_find((unsigned)bound_tex);
+                if (old) { old->w = old->h = 0; old->dxt_fmt = 0; }
+            }
+        } else {
+            DxtSlot *slot = dxt_find((unsigned)bound_tex);
+            if (slot && slot->w > 0) {
+                GLsizei_ ew = slot->w >> lvl; if (ew < 1) ew = 1;
+                GLsizei_ eh = slot->h >> lvl; if (eh < 1) eh = 1;
+                if (w == ew && h == eh) ifmt = slot->dxt_fmt;
+            }
         }
-    } else if (lvl == 0) {
-        last_dxt_w = 0;
-        last_dxt_h = 0;
     }
     // compressed internal formats (S3TC, sRGB S3TC) get compressed by the driver
     int dxt = (ifmt >= 0x83F0 && ifmt <= 0x83F3) || (ifmt >= 0x8C4C && ifmt <= 0x8C4F);
-    if (dxt) tex_dxt += (unsigned long)w * h; else tex_raw += (unsigned long)w * h * 4;
+    if (dxt) {
+        int bpp4 = ifmt == 0x83F0 || ifmt == 0x83F1 || ifmt == 0x8C4C || ifmt == 0x8C4D;
+        tex_dxt += (unsigned long)w * h / (bpp4 ? 2 : 1);
+    } else tex_raw += (unsigned long)w * h * 4;
     tex_count++;
     real_teximage2d(t, lvl, ifmt, w, h, b, fmt, ty, px);
 }
@@ -334,7 +437,6 @@ static void *glfwGetWindowMonitor(Win *w) { (void)w; return NULL; }
 // --- monitors ---
 static int the_monitor;
 static void *monitors[1] = { &the_monitor };
-static GLFWvidmode mode = { 1280, 720, 8, 8, 8, 60 };
 static void **glfwGetMonitors(int *n) { *n = 1; return monitors; }
 static void *glfwGetPrimaryMonitor(void) { return &the_monitor; }
 static const GLFWvidmode *glfwGetVideoMode(void *m) { (void)m; return &mode; }
@@ -386,7 +488,11 @@ static void update_pad(void) {
         HidNpadButton_R, HidNpadButton_Minus, HidNpadButton_Plus, 0, HidNpadButton_StickL, HidNpadButton_StickR,
         HidNpadButton_Up, HidNpadButton_Right, HidNpadButton_Down, HidNpadButton_Left };
     static int positional = -1;
-    if (positional < 0) { FILE *f = fopen(LX_ROOT "/padpos", "r"); positional = f != NULL; if (f) fclose(f); }
+    if (positional < 0) {
+        positional = lx_padpos_enabled ? 1 : 0;
+        FILE *f = fopen(LX_ROOT "/padpos", "r");
+        if (f) { fclose(f); positional = 1; }
+    }
     const u64 *map = positional ? by_position : by_label;
     for (int i = 0; i < NPADS; i++) {
         padUpdate(&pads[i]);
@@ -404,7 +510,7 @@ static void update_pad(void) {
                        ((pb & HidNpadButton_Down) ? 4 : 0) | ((pb & HidNpadButton_Left) ? 8 : 0);
     }
     u64 b = padGetButtons(&pads[0]);
-    // Minus + Plus together: on-screen keyboard. Its text replaces the field's: End, Backspaces, then the text, one key
+    // Minus + Plus together: on-screen keyboard. Its text replaces the field's: Ctrl+A, Backspace, then the text, one key
     // per frame (the game takes one key event per frame and drops the rest)
     static u32 kb_text[512]; static int kb_len, kb_pos = -1, kb_back;
     const u64 both = HidNpadButton_Minus | HidNpadButton_Plus;
@@ -424,9 +530,15 @@ static void update_pad(void) {
             swkbdClose(&kbd);
         }
     } else if (kb_pos >= 0) {
-        if (kb_back <= 64) {   // End, then 64 Backspaces
-            int k = kb_back++ ? 259 : 269;   // GLFW_KEY_BACKSPACE, GLFW_KEY_END
-            pad_keys[k] = 1; key_update(k, 0, 0); pad_keys[k] = 0; key_update(k, 0, 0);
+        if (kb_back == 0) {   // Ctrl+A selects all existing text (Minecraft checks glfwGetKey(LEFT_CONTROL))
+            kb_back = 1;
+            pad_keys[341] = 1; key_update(341, 0, 2);
+            pad_keys[65]  = 1; key_update(65,  0, 2);
+            pad_keys[65]  = 0; key_update(65,  0, 2);
+            pad_keys[341] = 0; key_update(341, 0, 0);
+        } else if (kb_back == 1) {   // Backspace clears it
+            kb_back = 2;
+            pad_keys[259] = 1; key_update(259, 0, 0); pad_keys[259] = 0; key_update(259, 0, 0);
         } else if (kb_pos < kb_len) cb.chr(&win, kb_text[kb_pos++]);
         else kb_pos = -1;
     }
@@ -488,9 +600,9 @@ static int glfw_to_char(int k, int shift) {
 // D-pad up camera view.
 // In menus (cursor shown): sticks move the pointer, A (or ZR) clicks, Y right-clicks (split a stack), ZL held is Shift
 // (A then quick-moves a stack), B is Escape, X closes the inventory.
-enum { K_SPACE = 32, K_A = 65, K_D = 68, K_E = 69, K_Q = 81, K_S = 83, K_W = 87, K_ESC = 256, K_TAB = 258,
-       K_RIGHT = 262, K_LEFT = 263, K_DOWN = 264, K_UP = 265,
-       K_F3 = 292, K_F5 = 294, K_LSHIFT = 340, K_LCTRL = 341 };
+enum { K_SPACE = 32, K_A = 65, K_D = 68, K_E = 69, K_F = 70, K_Q = 81, K_S = 83, K_T = 84, K_W = 87,
+       K_ESC = 256, K_TAB = 258, K_RIGHT = 262, K_LEFT = 263, K_DOWN = 264, K_UP = 265,
+       K_F1 = 290, K_F2 = 291, K_F3 = 292, K_F5 = 294, K_LSHIFT = 340, K_LCTRL = 341 };
 static void key_event(int k, int down) {   // from the controller
     if (pad_keys[k] == down) return;
     pad_keys[k] = down;
@@ -506,25 +618,26 @@ static double poll_gyro_dt_yaw_pitch(double dt, double *out_dyaw, double *out_dp
     if (!lx_gyro_enabled || dt <= 0) return 0;
     u32 style = padGetStyleSet(&pads[0]);
     HidSixAxisSensorHandle h = gyro_hh;
-    if (style & HidNpadStyleTag_NpadHandheld) h = gyro_hh;
-    else if (style & HidNpadStyleTag_NpadFullKey) h = gyro_pro;
-    else if (style & HidNpadStyleTag_NpadJoyDual) h = gyro_dual[1];
-    HidSixAxisSensorState st[8];
-    size_t n = hidGetSixAxisSensorStates(h, st, 8);
+    static u64 prev_hh, prev_pro, prev_dual;
+    u64 *prev_sample = &prev_hh;
+    if (style & HidNpadStyleTag_NpadHandheld) { h = gyro_hh; prev_sample = &prev_hh; }
+    else if (style & HidNpadStyleTag_NpadFullKey) { h = gyro_pro; prev_sample = &prev_pro; }
+    else if (style & HidNpadStyleTag_NpadJoyDual) { h = gyro_dual[1]; prev_sample = &prev_dual; }
+    HidSixAxisSensorState st[16];
+    size_t n = hidGetSixAxisSensorStates(h, st, 16);
     if (!n || !(st[n - 1].attributes & HidSixAxisSensorAttribute_IsConnected)) return 0;
 
-    static u64 prev_sample;
     double wx = 0, wy = 0, wz = 0, ax = 0, ay = -1, az = 0;
     int used = 0;
     for (size_t i = 0; i < n; i++) {
-        if (st[i].sampling_number <= prev_sample) continue;
+        if (st[i].sampling_number <= *prev_sample) continue;
         wx += st[i].angular_velocity.x;
         wy += st[i].angular_velocity.y;
         wz += st[i].angular_velocity.z;
         ax = st[i].acceleration.x;
         ay = st[i].acceleration.y;
         az = st[i].acceleration.z;
-        prev_sample = st[i].sampling_number;
+        *prev_sample = st[i].sampling_number;
         used++;
     }
     if (!used) return 0;
@@ -534,11 +647,13 @@ static double poll_gyro_dt_yaw_pitch(double dt, double *out_dyaw, double *out_dp
     double g_yz = hypot(ay, az);
     double yaw_rate = (g_yz > 0.15) ? (wy * ay + wz * az) / g_yz : wz;
     double pitch_rate = -wx;
+    if (lx_gyro_invert_y) pitch_rate = -pitch_rate;
     (void)ax;
 
     // Tiny stationary noise deadzone (turns/sec)
     if (fabs(yaw_rate) < 0.006) yaw_rate = 0;
     if (fabs(pitch_rate) < 0.006) pitch_rate = 0;
+    if (cursor_mode == GLFW_CURSOR_DISABLED && (padGetButtons(&pads[0]) & HidNpadButton_Down)) return 0;
 
     // Switch angular_velocity is in turns/s; 2400 mouse units = 1 full 360-deg turn at MC 100% sensitivity
     double scale = dt * 2400.0 * (double)lx_gyro_sens;
@@ -548,6 +663,7 @@ static double poll_gyro_dt_yaw_pitch(double dt, double *out_dyaw, double *out_dp
 }
 static void pad_kbm(void) {
     static u64 last_tick;
+    static int down_chord_used;
     u64 now = armGetSystemTick();
     double dt = last_tick ? armTicksToNs(now - last_tick) / 1e9 : 0;
     if (dt > 0.1) dt = 0.1;
@@ -556,24 +672,35 @@ static void pad_kbm(void) {
     HidAnalogStickState l = padGetStickPos(&pads[0], 0), r = padGetStickPos(&pads[0], 1);
     double lx = l.x / 32767.0, ly = l.y / 32767.0, rx = r.x / 32767.0, ry = r.y / 32767.0;
     int ingame = cursor_mode == GLFW_CURSOR_DISABLED;
+    int down_held = (b & HidNpadButton_Down) != 0;
+    if (!down_held || !ingame) down_chord_used = 0;
+    else if (b & (HidNpadButton_X | HidNpadButton_Y | HidNpadButton_A | HidNpadButton_B | HidNpadButton_Minus))
+        down_chord_used = 1;
     static int first_in;
     if (!first_in && (b || fabs(lx) > 0.25 || fabs(ly) > 0.25 || fabs(rx) > 0.25 || fabs(ry) > 0.25)) {
         first_in = 1;
         lx_logf("pad_kbm: first input b=%#lx ingame=%d cb=(cur=%p btn=%p key=%p)\n",
                 (unsigned long)b, ingame, (void *)cb.cursor, (void *)cb.button, (void *)cb.key);
     }
-    if ((b & HidNpadButton_Down) && (down & HidNpadButton_Minus)) {
+    if (down_held && (down & HidNpadButton_Minus)) {
         lx_gyro_enabled = !lx_gyro_enabled;
         lx_logf("gyro: %s\n", lx_gyro_enabled ? "ON" : "OFF");
     }
     if (ingame) {
+        int chord = down_held;
         key_event(K_RIGHT, 0); key_event(K_LEFT, 0); key_event(K_DOWN, 0); key_event(K_UP, 0);
         key_event(K_W, ly > 0.4); key_event(K_S, ly < -0.4); key_event(K_A, lx < -0.4); key_event(K_D, lx > 0.4);
-        key_event(K_SPACE, !!(b & HidNpadButton_A)); key_event(K_LSHIFT, !!(b & HidNpadButton_B));
-        key_event(K_Q, !!(b & HidNpadButton_Y)); key_event(K_LCTRL, !!(b & HidNpadButton_StickL));
+        key_event(K_SPACE, !chord && !!(b & HidNpadButton_A));
+        key_event(K_LSHIFT, !chord && !!(b & HidNpadButton_B));
+        key_event(K_Q, !chord && !!(b & HidNpadButton_Y));
+        key_event(K_LCTRL, !!(b & HidNpadButton_StickL));
+        key_event(K_F, chord && !!(b & HidNpadButton_X));   // D-Pad Down + X: offhand swap
+        key_event(K_T, chord && !!(b & HidNpadButton_Y));   // D-Pad Down + Y: chat
+        key_event(K_F2, chord && !!(b & HidNpadButton_A));  // D-Pad Down + A: screenshot
+        key_event(K_F1, chord && !!(b & HidNpadButton_B));  // D-Pad Down + B: toggle HUD
         key_event(K_F5, !!(b & HidNpadButton_Up));
-        key_event(K_TAB, !!(b & HidNpadButton_Down));
-        key_event(K_F3, !(b & HidNpadButton_Down) && !!(b & HidNpadButton_Minus));
+        key_event(K_TAB, chord && !down_chord_used);
+        key_event(K_F3, !chord && !!(b & HidNpadButton_Minus));
         button_event(0, !!(b & HidNpadButton_ZR)); button_event(1, !!(b & HidNpadButton_ZL));
         button_event(2, !!(b & HidNpadButton_StickR));
         if (cb.scroll && (down & (HidNpadButton_L | HidNpadButton_Left))) cb.scroll(&win, 0, 1);
@@ -590,7 +717,7 @@ static void pad_kbm(void) {
         // close the inventory X just opened, over and over)
         for (int k = 0; k < 512; k++) if (pad_keys[k] && k != K_ESC && k != K_LSHIFT && k != K_E) key_event(k, 0);
         button_event(2, 0);
-        double dz = 0.15, speed = 700 * dt;
+        double dz = 0.15, speed = 700.0 * ((double)H / 720.0) * dt;
         double mx = fabs(lx) > dz ? lx : fabs(rx) > dz ? rx : 0, my = fabs(ly) > dz ? ly : fabs(ry) > dz ? ry : 0;
         if (mx || my) {
             mouse_x += mx * speed; mouse_y -= my * speed;
@@ -609,7 +736,7 @@ static void pad_kbm(void) {
         key_event(K_LEFT,  !!(b & HidNpadButton_Left));
         key_event(K_RIGHT, !!(b & HidNpadButton_Right));
     }
-    key_event(K_E, !!(b & HidNpadButton_X));
+    key_event(K_E, !!(b & HidNpadButton_X) && !(ingame && down_held));
     if (ingame) key_event(K_ESC, !!(b & HidNpadButton_Plus));
 }
 

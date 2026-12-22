@@ -7,15 +7,24 @@ Minecraft: Java Edition on **Nintendo Switch** (Horizon OS / Atmosphère) runnin
 ## Features
 
 - **OpenJDK 25 HotSpot Server JIT on Horizon OS** (`lxnx` Linux AArch64 syscall/pthread/JIT dual-mapping compatibility layer over `libnx`, signal-free `SafeFetch`/null-check handling, `virtmem`-tracked lazy reservations, `-XX:-VMContinuations` support).
-- **Hardware-accelerated OpenGL 4.3** via Mesa Nouveau (`GL=1` / `switch-mesa`) with safe automatic **DXT5 (`GL_COMPRESSED_RGBA_S3TC_DXT5_EXT`)** compression for large static RGBA8 textures (`>= 64x64`, multiple-of-4).
+- **Hardware-accelerated OpenGL 4.3** via Mesa Nouveau (`GL=1` / `switch-mesa`) with safe automatic **DXT5 (`GL_COMPRESSED_RGBA_S3TC_DXT5_EXT`)** compression for large static RGBA8 textures (`>= 64x64`, multiple-of-4); auto-DXT disables itself when Iris Shaders is detected to protect shader normal/specular/LUT textures.
+- **Non-mod performance levers**:
+  - Mesa threaded context via `GALLIUM_THREAD=1` + `mesa_glthread=true`; display VSync override (`Game Default`, `Force OFF (Max FPS)`, `Force 60Hz`, `Half 30Hz (Shaders)` via `eglSwapInterval`).
+  - JVM GC/young-gen tuning (`-XX:NewRatio=2`, `-XX:SurvivorRatio=6`, selectable SerialGC or 2-thread ParallelGC) and dynamic `-Xms384m` for ≥896 MiB presets.
+  - Read-only **32 KiB × 32 LRU `pread64` block cache** (1 MiB slab) for Java `ZipFile`/classloading and `.mca` chunk reads.
 - **Native SDL2 Switch Launcher**:
-  - Downloads any Mojang release/snapshot directly from `version_manifest_v2.json` to `sdmc:/mc/`.
+  - Downloads any Mojang release/snapshot directly from `version_manifest_v2.json` to `sdmc:/mc/`, with instant offline fast-start (`nifm`), parallel `curl_multi` asset downloads, and an asset verification stamp cache.
   - **One-button Fabric Installer (`[ZR]`)**: fetches latest Fabric Loader & profile JSON from `meta.fabricmc.net` for any version.
-  - **Built-in Mod Manager (`[ZL]`)**: enable/disable/delete local mods in `sdmc:/mc/mods/` and browse/search/install Fabric mods from **Modrinth**.
-  - Tunable JVM RAM limit, username (`swkbd`), gyroscope aim sensitivity, and Switch battery + charger indicator in the header.
+  - **Built-in Mod Manager (`[ZL]` in launcher)**: per-version mods folders (`sdmc:/mc/mods/<mc_version>`) with seamless legacy `sdmc:/mc/mods/` fallback, **Switch Performance Pack (`[+]`, 6 mods including ModernFix)**, 3 tabs for Installed Mods / Modrinth Mods / **Modrinth Shaders (Iris)** with dependency tracking, metadata-backed installed badges, one-click Iris install, `shaderpacks/shaders_meta.json` and `config/iris.properties` tuning, and two-step delete confirmation.
+  - **Scrollable Settings & Tuning Modal (`[Y]`)**: username (`swkbd`), JVM RAM, Auto docked/handheld / 720p / 540p / 360p resolution, gyro aim + sensitivity + invert Y, controller mode, button layout, Mesa GLThread, perf/GC logging, audio toggle, VSync mode, GC mode, Texture DXT mode, CPU preset, asset verify-cache reset, and manifest refresh.
+  - **Touch-first modern UI** (Midnight Slate + Minecraft Emerald palette): rounded cards, semantic pills, graphical battery widget, scrollbars, and tactile press feedback on every button. Tap or swipe to drag-scroll every list, tap inline mod actions (`Enable`/`Disable`, `Delete`, `Install`/`Update`), tap Settings value arrows, and cancel downloads with the on-screen `Cancel` button (in addition to `[Hold B]`).
+  - **Event-driven rendering**, smooth key-repeat scrolling with page jumps (`StickR Up/Down`, `[ZL]/[ZR]`), touchscreen tap + drag-scroll navigation, and a 4-tab Crash/Log Viewer (`latest.log`, Crash Report, `lx.prev.log`, Mesa `h.prev.log`) with error-line jump (`[X]`) and top/bottom toggle (`[Y]`).
+  - Tunable JVM RAM limit (`-XX:MinHeapFreeRatio=20 -XX:MaxHeapFreeRatio=60`, 64 MiB code cache), offline UUIDv3 (`OfflinePlayer:<name>`), and Switch battery + charger indicator in the header.
+- **Multiplayer & LAN (IPv4 BSD sockets)**: persistent `libnx` `bsd:u` socket service across launcher and JVM, Linux syscall shims for `AF_INET` TCP/UDP (`socket`, `bind`, `connect`, `listen`, `accept4`, `sendto`/`recvfrom`, `sendmsg`/`recvmsg`, `setsockopt`/`getsockopt`), virtual `/etc/hosts` and `/etc/resolv.conf` (DNS from `nifm` with public fallback), and socket readiness integrated into `epoll_pwait`/`ppoll`/`pselect6` for Minecraft LAN discovery and online servers.
 - **Gamepad & 6-Axis Gyroscope Aim**:
   - Native GLFW Switch Pro controller mapping (works out of the box with mods like MidnightControls) plus Pad-KBM fallback and visible software menu cursor for vanilla versions.
-  - Built-in Joy-Con / handheld 6-axis IMU fine aim.
+  - Built-in Joy-Con / handheld 6-axis IMU fine aim (per-sensor-mode tracking, optional Y inversion, D-Pad Down chord modifier with gyro suppression: X=Offhand, Y=Chat, A=Screenshot, B=HUD, Minus=Gyro toggle).
+- **Boot & runtime**: stock Horizon `FastLoad` CPU boost during JVM/mod loading restored at frame 30, auto docked/handheld resolution (`AppletOperationMode`), rotated `lx.prev.log` / `h.prev.log` crash logs, and hardware OfflinePlayer UUIDv3.
 
 ## Repository Layout
 
@@ -31,16 +40,26 @@ Minecraft: Java Edition on **Nintendo Switch** (Horizon OS / Atmosphère) runnin
 2. *(Optional for Sodium)* Copy `sodium-options.json` to `sdmc:/mc/config/sodium-options.json`.
 3. Launch via **Atmosphère Title Override** (hold `R` while opening any game — do **not** run in applet mode due to memory limits).
 4. In the launcher:
-   - `[D-Pad Up/Down]` — select Minecraft version (`[L/R]` filter tabs)
+   - `[D-Pad Up/Down]` — select Minecraft version (`StickR Up/Down` page jump, `[L/R]` filter tabs, touchscreen tap to select/launch, drag list to scroll)
    - `[ZR]` — install Fabric Loader profile for selected version
-   - `[ZL]` — open Mod Manager (Local Mods / Modrinth browser)
+   - `[ZL]` — open Mod Manager (Local Mods / Modrinth Mods / Modrinth Shaders; `[ZL]/[ZR]` page jump, `[+]` Switch Performance Pack, `[X]` Install Iris in Shaders tab)
    - `[A]` / `[+]` — download & launch
    - `[D-Pad Left]` / `[D-Pad Right]` — adjust JVM RAM / Gyro sensitivity
-   - `[X]` — edit username, `[Y]` — toggle gyro, `[-]` — quit
+   - `[X]` — edit username, `[Y]` — Settings & Tuning modal, `[B]` — 4-tab Crash/Log Viewer, `[-]` — quit
+   - Click the **left stick** to cycle the framebuffer between Auto (720p docked / 540p handheld), 720p, 540p, and 360p. The launcher saves the selection and uses it on the next launch.
+   - Click the **right stick** to apply the CPU preset. It caps render distance at 8 chunks and simulation distance at 5 in `sdmc:/mc/options.txt`. You can still change both in Minecraft.
+
+For vanilla **Minecraft 1.5.2**, select the **Classic 1.5.2** tab with `[L/R]` and press `[A]`. The launcher downloads Mojang's client and resources and starts it through the included LWJGL compatibility layer. Its worlds, texture packs, and options live under `sdmc:/mc/legacy/1.5.2/`.
+
+`sdmc:/mc/lx.log` (with the previous boot rotated to `lx.prev.log`, Mesa stderr to `h.prev.log`) reports FPS, frames over 33.3 ms, and average/maximum time inside EGL swap. The `cpu:` line shows the busiest tracked JVM/shim threads and the render thread's CPU usage. 100% is one CPU core. Compare several consecutive samples because the kernel can post CPU time when a thread is descheduled. Total CPU usage covers tracked threads only. Time inside EGL swap includes presentation or VSync waits and is separate from GPU execution time.
+
+Compare resolutions on the same scene after chunks load, and compare the CPU preset at the same resolution during movement. To also log GC and safepoint pauses, create the empty file `sdmc:/mc/perf` before using the launcher. With `autolaunch`, add `-Xlog:gc,safepoint=info:stdout:uptimemillis,tags` to `args.txt` before the main class.
 
 ## Building
 
 Requires **devkitPro (`devkitA64`)**, Switch portlibs (`SDL2`, `SDL2_ttf`, `libcurl`, `jansson`, `mesa`, `libdrm_nouveau`, `openal-soft`), and a pre-linked OpenJDK 25 HotSpot + musl + LWJGL static object (`j-server.o`, built with `patches/jdk25u-hotspot-nx.patch` applied to `jdk25u`):
+
+The embedded 1.5.2 bridge also requires a host JDK 25 or newer. The build downloads LWJGL 3.4.1 Java jars into the build directory. Set `LWJGL_JAVA_DIR` to an existing `libraries/org/lwjgl` directory to build offline.
 
 ```bash
 export DEVKITPRO=/opt/devkitpro

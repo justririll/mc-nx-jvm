@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <malloc.h>
 #include <elf.h>
 #include <sys/stat.h>
@@ -37,6 +38,10 @@ void lx_log_flush(void) {
     if (!lx_log || !log_lock_try()) return;
     log_flush_locked();
     mutexUnlock(&log_lock);
+}
+// Periodic flush helper: only flush when forced (timed tick) or the buffer is worth an SD write.
+static void lx_log_flush_if_needed(int force) {
+    if (force || __atomic_load_n(&log_len, __ATOMIC_RELAXED) >= 16384) lx_log_flush();
 }
 void lx_log_write(const void *buf, size_t n) {
     if (!lx_log || !log_lock_try()) return;
@@ -86,10 +91,33 @@ static _Noreturn void app_fatal(const char *what, Result rc, void *caller) {
 void __wrap_fatalThrow(Result rc) { app_fatal("fatalThrow", rc, __builtin_return_address(0)); }
 void __wrap_diagAbortWithResult(Result rc) { app_fatal("diagAbortWithResult", rc, __builtin_return_address(0)); }
 
-static void at_exit(void) { lx_logf("atexit: process exiting\n"); lx_log_flush(); }
+// Horizon CPU/GPU boost mode (FastLoad boosts CPU and throttles GPU during loading).
+static int cpu_boost;
+static int jvm_started;
+void lx_set_cpu_boost(int fast_load) {
+    fast_load = fast_load != 0;
+    if (cpu_boost == fast_load) return;
+    ApmCpuBoostMode mode = fast_load ? ApmCpuBoostMode_FastLoad : ApmCpuBoostMode_Normal;
+    Result rc = appletSetCpuBoostMode(mode);
+    if (R_FAILED(rc)) {
+        lx_logf("cpu boost: %s failed (%#x)\n", fast_load ? "FastLoad" : "Normal", rc);
+        return;
+    }
+    cpu_boost = fast_load;
+    lx_logf("cpu boost: %s\n", fast_load ? "FastLoad" : "Normal");
+}
+
+static int socket_inited;
+static void at_exit(void) {
+    lx_logf("atexit: process exiting\n");
+    if (socket_inited) { socketExit(); socket_inited = 0; }
+    lx_set_cpu_boost(0);
+    lx_log_flush();
+}
 
 _Noreturn void lx_exit_process(int code) {
     lx_logf("exit(%d)\n", code);
+    lx_set_cpu_boost(0);
     lx_log_flush();
     if (code != 0) {
         FILE *ef = fopen(LX_ROOT "/last_exit", "w");
@@ -97,9 +125,9 @@ _Noreturn void lx_exit_process(int code) {
     } else {
         remove(LX_ROOT "/last_exit");
     }
-    // libnx's exit returns to the loader with the main thread's saved context; from any other thread (Minecraft exits
-    // from its server thread) that jumps into the weeds, so leave directly
-    if (threadGetCurHandle() != envGetMainThreadHandle()) svcExitProcess();
+    // libnx's exit returns to the loader with the main thread's saved context; after the JVM starts, live
+    // watchdog/statlog/JVM threads and the switched stack would crash Atmosphère/hbl, so leave directly.
+    if (jvm_started || threadGetCurHandle() != envGetMainThreadHandle()) svcExitProcess();
     exit(code);
 }
 
@@ -107,9 +135,15 @@ volatile int lx_sys_trace = 0;   // debug: log every syscall (but futex/yield/cl
 long __lx_syscall(long n, long a, long b, long c, long d, long e, long f) {
     int handled;
     static int nfut=0; if (lx_sys_trace && (n != 98 || nfut++ < 25) && n != 124 && n != 113) lx_logf("sys %ld(%lx, %lx, %lx, %lx)\n", n, a, b, c, d);
+    // HotSpot and musl hit these frequently across threads. They do not use the FS or memory map.
+    switch (n) {
+    case LX_clock_gettime: case LX_clock_nanosleep: case LX_nanosleep:
+    case LX_futex: case LX_sched_yield:
+        return lx_sys_thread(n, a, b, c, d, e, f, &handled);
+    }
     long r = lx_sys_fs(n, a, b, c, d, e, f, &handled);
-    if (!handled) r = lx_sys_mem(n, a, b, c, d, e, f, &handled);
     if (!handled) r = lx_sys_thread(n, a, b, c, d, e, f, &handled);
+    if (!handled) r = lx_sys_mem(n, a, b, c, d, e, f, &handled);
     if (!handled) { lx_logf("unimplemented syscall %ld (%lx, %lx, %lx)\n", n, a, b, c); r = -LX_ENOSYS; }
     return r;
 }
@@ -136,7 +170,7 @@ static void watchdog(void *arg) {
     u64 prev = armGetSystemTick();
     for (int n = 0;; n++) {
         svcSleepThread(100000000ll);
-        lx_log_flush();
+        lx_log_flush_if_needed(n % 10 == 0);
         // The system tick keeps running while the console sleeps (or we sit suspended behind the HOME menu), and all
         // our threads stop. Back from that, the time since the last frame says nothing: start counting again.
         u64 now = armGetSystemTick();
@@ -154,44 +188,102 @@ static void watchdog(void *arg) {
     }
 }
 
-volatile unsigned long lx_frames, lx_frame_max_us;   // eglSwapBuffers calls and the longest frame, for the stats line
+int lx_perf_enabled;
+static atomic_ulong frames, frame_max_ticks, swap_max_ticks;
+static atomic_ulong swap_total_ticks, slow_frames;
+
+static void record_max(atomic_ulong *maximum, unsigned long ticks) {
+    unsigned long previous = atomic_load_explicit(maximum, memory_order_relaxed);
+    while (previous < ticks &&
+           !atomic_compare_exchange_weak_explicit(maximum, &previous, ticks,
+                                                  memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+void lx_record_swap(u64 start, u64 end) {
+    static u64 last_end;
+    if (last_end) {
+        u64 frame_ticks = end - last_end;
+        record_max(&frame_max_ticks, frame_ticks);
+        if (frame_ticks > armNsToTicks(33333333))
+            atomic_fetch_add_explicit(&slow_frames, 1, memory_order_relaxed);
+    }
+    last_end = end;
+    record_max(&swap_max_ticks, end - start);
+    atomic_fetch_add_explicit(&swap_total_ticks, end - start, memory_order_relaxed);
+    atomic_fetch_add_explicit(&frames, 1, memory_order_relaxed);
+}
+
 static void statlog(void *arg) {
     (void)arg;
-    unsigned long last_frames = 0;
+    unsigned long last_frames = 0, last_swap_total = 0, last_slow = 0;
+    u64 last_tick = armGetSystemTick();
     for (;;) {
-        svcSleepThread(2000000000ll);
-        unsigned long fr = lx_frames;
-        lx_logf("fps %.1f, longest frame %lu ms\n", (fr - last_frames) / 2.0, lx_frame_max_us / 1000);
-        lx_frame_max_us = 0;
+        int perf = lx_perf_enabled;
+        svcSleepThread(perf ? 2000000000ll : 10000000000ll);
+        u64 now = armGetSystemTick();
+        unsigned long fr = atomic_load_explicit(&frames, memory_order_relaxed);
+        unsigned long swap_total = atomic_load_explicit(&swap_total_ticks, memory_order_relaxed);
+        unsigned long slow = atomic_load_explicit(&slow_frames, memory_order_relaxed);
+        unsigned long frame_max = atomic_exchange_explicit(&frame_max_ticks, 0, memory_order_relaxed);
+        unsigned long swap_max = atomic_exchange_explicit(&swap_max_ticks, 0, memory_order_relaxed);
+        double seconds = armTicksToNs(now - last_tick) / 1e9;
+        unsigned long frame_count = fr - last_frames;
+        double mean_swap_ms = frame_count ? armTicksToNs(swap_total - last_swap_total) / (1e6 * frame_count) : 0;
+        lx_logf("fps %.1f, frames >33.3 ms %lu, longest frame %.1f ms, EGL swap avg/max %.1f/%.1f ms\n",
+                frame_count / seconds, slow - last_slow, armTicksToNs(frame_max) / 1e6,
+                mean_swap_ms, armTicksToNs(swap_max) / 1e6);
+        if (perf) lx_log_thread_cpu(now);
         last_frames = fr;
+        last_swap_total = swap_total;
+        last_slow = slow;
+        last_tick = now;
         u64 used = 0, total = 0;
         svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
         svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
-        struct mallinfo mi = mallinfo();
         char gl[128]; void lx_gl_stats(char *, size_t); lx_gl_stats(gl, sizeof gl);
         extern unsigned long lx_audio_appended, lx_audio_released, lx_audio_dropped;
-        lx_logf("watchdog: memory %lu of %lu MiB, newlib heap %lu MiB in use; textures: %s; audio buffers %lu queued %lu back, %lu frames dropped\n",
-                used >> 20, total >> 20, (unsigned long)mi.uordblks >> 20, gl, lx_audio_appended, lx_audio_released, lx_audio_dropped);
+        if (perf) {
+            struct mallinfo mi = mallinfo();
+            lx_logf("watchdog: memory %lu of %lu MiB, newlib heap %lu MiB in use; textures: %s; audio buffers %lu queued %lu back, %lu frames dropped\n",
+                    used >> 20, total >> 20, (unsigned long)mi.uordblks >> 20, gl, lx_audio_appended, lx_audio_released, lx_audio_dropped);
+        } else {
+            lx_logf("watchdog: memory %lu of %lu MiB; textures: %s; audio buffers %lu queued %lu back, %lu frames dropped\n",
+                    used >> 20, total >> 20, gl, lx_audio_appended, lx_audio_released, lx_audio_dropped);
+        }
     }
+}
+
+// Keep the previous boot's logs for the crash/log viewer instead of truncating them away.
+static void rotate_log(const char *path, const char *prev) {
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0) return;
+    unlink(prev);
+    rename(path, prev);
 }
 
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     lx_fs_init();
+    Result sock_rc = socketInitializeDefault();
+    socket_inited = R_SUCCEEDED(sock_rc);
     appletSetAutoSleepDisabled(true);   // long installs / play sessions without input must not suspend us
     appletSetMediaPlaybackState(true);
+    rotate_log(LX_ROOT "/lx.log", LX_ROOT "/lx.prev.log");
     lx_log = fopen(LX_ROOT "/lx.log", "w");   // truncate; lx_log stays as the "logging on" marker
     if (lx_log) fclose(lx_log);
     s64 sd_free = 0, sd_total = 0;
     FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
     if (sd) { fsFsGetFreeSpace(sd, "/", &sd_free); fsFsGetTotalSpace(sd, "/", &sd_total); }
+    rotate_log(LX_ROOT "/h.log", LX_ROOT "/h.prev.log");
     freopen(LX_ROOT "/h.log", "w", stderr);   // Horizon-side stderr (Mesa)
     setvbuf(stderr, NULL, _IONBF, 0);
     atexit(at_exit);
         lx_logf("lxnx start, SD %lld of %lld MiB free\n", (long long)(sd_free >> 20), (long long)(sd_total >> 20));
+    if (!socket_inited) lx_logf("socketInitializeDefault failed (%#x)\n", sock_rc);
 
     mkdir(LX_ROOT "/tmp", 0777); mkdir(LX_ROOT "/home", 0777);
-    mkdir(LX_ROOT "/jre", 0777); mkdir(LX_ROOT "/jre/bin", 0777); FILE *jf = fopen(LX_ROOT "/jre/bin/java", "ab"); if (jf) fclose(jf);
+    mkdir(LX_ROOT "/jre", 0777); mkdir(LX_ROOT "/jre/bin", 0777);
+    if (access(LX_ROOT "/jre/bin/java", F_OK) != 0) { FILE *jf = fopen(LX_ROOT "/jre/bin/java", "ab"); if (jf) fclose(jf); }
     mkdir(LX_ROOT "/jre/lib", 0777);
     mkdir(LX_ROOT "/jre/lib/zero", 0777); mkdir(LX_ROOT "/jre/lib/server", 0777);
     mkdir(LX_ROOT "/natives", 0777);
@@ -202,8 +294,11 @@ int main(int argc, char **argv) {
         "liblwjgl_tinyfd.so", "liblwjgl_freetype.so", "libglfw.so", "libopenal.so", "libopenal.so.1", NULL };
     for (int k = 0; jlibs[k]; k++) {
         char path[256]; snprintf(path, sizeof path, LX_ROOT "/jre/lib/%s", jlibs[k]);
-        FILE *pf = fopen(path, "ab"); if (pf) fclose(pf);
+        if (access(path, F_OK) != 0) { FILE *pf = fopen(path, "ab"); if (pf) fclose(pf); }
     }
+    lx_recover_options();
+    lx_load_launcher_config();
+    lx_perf_enabled |= access(LX_ROOT "/perf", F_OK) == 0;   // keep perf_log from launcher.json OR'd with marker
     // Launch UI unless sdmc:/mc/autolaunch exists; otherwise read args.txt directly
     static char *args[256];
     int nargs = 0;
@@ -253,12 +348,14 @@ int main(int argc, char **argv) {
 
     lx_logf("java main: %d args, stack %p, tls %p+%#lx/%#lx align %lu\n", nargs, stack, __tdata_lma,
             (long)phdrs[1].p_filesz, (long)phdrs[1].p_memsz, (unsigned long)phdrs[1].p_align);
-    static Thread wd;
-    if (R_SUCCEEDED(threadCreate(&wd, watchdog, NULL, NULL, 0x4000, 0x2C, -2))) threadStart(&wd);
-    static Thread sl;
-    if (R_SUCCEEDED(threadCreate(&sl, statlog, NULL, NULL, 0x4000, 0x2C, -2))) threadStart(&sl);
     lx_thread_init_main();
+    jvm_started = 1;
+    static Thread wd;
+    if (R_SUCCEEDED(threadCreate(&wd, watchdog, NULL, NULL, 0x4000, 0x2B, -2))) threadStart(&wd);
+    static Thread sl;
+    if (R_SUCCEEDED(threadCreate(&sl, statlog, NULL, NULL, 0x4000, 0x35, -2))) threadStart(&sl);
     void lx_prof_start(void); lx_prof_start();
+    lx_set_cpu_boost(1);   // FastLoad during JVM/Minecraft boot; glfwSwapBuffers restores Normal at frame 30
     static uintptr_t saved_sp;
     lx_call_on_stack(block, (int (*)(void *))lx_java_entry, (void *)block, &saved_sp);
 }

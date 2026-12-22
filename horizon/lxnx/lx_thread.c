@@ -20,10 +20,19 @@ typedef struct LxThread {
 } LxThread;
 
 static __thread LxThread *cur;
+static __thread int audio_thread_self;
 static LxThread main_thread = { .tid = 1, .is_main = 1 };
 static int next_tid = 2, next_core;
 static LxThread *dead;
 static Mutex thr_lock;
+
+// Horizon fixed-priority scheduling: lower numbers preempt higher ones (app range 0x1C..0x3B, default 0x2C).
+// Keep mask 0x7 (all 3 application cores) so background workers still use every core on loading screens, while
+// their lower priority guarantees the render and audio threads preempt them immediately.
+static void set_thread_prio_core(Handle h, u32 prio, s32 preferred_core) {
+    svcSetThreadPriority(h, prio);
+    svcSetThreadCoreMask(h, preferred_core, 0x7);
+}
 
 // lx_call_on_stack(arg, fn, stack_top, save_sp): saves sp to *save_sp, switches to stack_top, calls fn(arg), then
 // lx_thread_returned(result) - never returns to the caller's frame.
@@ -55,18 +64,156 @@ _Noreturn void lx_switch_and_call(uintptr_t sp, void (*fn)(uintptr_t, uintptr_t)
 // offsets into the binary to prof.txt - symbolize with addr2line -f on the .elf.
 #define PROF_MAX_THREADS 128
 #define PROF_SLOTS (1 << 16)
-static Handle prof_threads[PROF_MAX_THREADS];
-static int prof_tid[PROF_MAX_THREADS];
+typedef struct {
+    Handle handle;
+    int tid;
+    char name[16];  // Linux PR_SET_NAME limit, including the terminator
+    u64 ticks;
+    bool has_ticks;
+} TrackedThread;
+static TrackedThread prof_threads[PROF_MAX_THREADS];
 static Mutex prof_lock;
+static int render_tid, audio_tid;
 static void prof_add(Handle h, int tid) {
     mutexLock(&prof_lock);
-    for (int i = 0; i < PROF_MAX_THREADS; i++) if (!prof_threads[i]) { prof_threads[i] = h; prof_tid[i] = tid; break; }
+    for (int i = 0; i < PROF_MAX_THREADS; i++) {
+        if (prof_threads[i].handle) continue;
+        prof_threads[i] = (TrackedThread){ .handle = h, .tid = tid };
+        break;
+    }
     mutexUnlock(&prof_lock);
 }
 static void prof_remove(Handle h) {
     mutexLock(&prof_lock);
-    for (int i = 0; i < PROF_MAX_THREADS; i++) if (prof_threads[i] == h) prof_threads[i] = 0;
+    for (int i = 0; i < PROF_MAX_THREADS; i++) if (prof_threads[i].handle == h) prof_threads[i].handle = 0;
     mutexUnlock(&prof_lock);
+}
+
+static void record_thread_name(const char *name) {
+    if (!cur || !name) return;
+    mutexLock(&prof_lock);
+    for (int i = 0; i < PROF_MAX_THREADS; i++) {
+        TrackedThread *t = &prof_threads[i];
+        if (!t->handle || t->tid != cur->tid) continue;
+        // Keep labels on one log line even if Java uses a control character in a thread name.
+        size_t n = strnlen(name, sizeof t->name - 1);
+        for (size_t j = 0; j < n; j++) t->name[j] = (unsigned char)name[j] < 32 ? '?' : name[j];
+        t->name[n] = '\0';
+        break;
+    }
+    int protected_thread = cur->tid == render_tid || cur->tid == audio_tid || audio_thread_self;
+    u32 prio = 0;
+    s32 core = -1;
+    static int bg_core = 1;
+    if (strstr(name, "Render thread")) { prio = 0x2A; core = 0; }
+    else if (strstr(name, "Sound") || strstr(name, "OpenAL") || strstr(name, "Audio")) { prio = 0x28; core = 1; }
+    else if (strstr(name, "Server thread")) { prio = 0x2C; core = 1; }
+    else if (strstr(name, "VM Thread")) { prio = 0x2B; core = 1; }
+    else if (strstr(name, "C1 Compiler") || strstr(name, "C2 Compiler") || strstr(name, "Chunk") ||
+             strstr(name, "Worker-") || strstr(name, "IO-Worker") || strstr(name, "ForkJoinPool") ||
+             strstr(name, "GC Thread") || strstr(name, "Netty") || strstr(name, "Downloader") ||
+             strstr(name, "Resource")) {
+        prio = 0x32;
+        core = bg_core;
+        bg_core = bg_core == 1 ? 2 : 1;   // spread CPU-heavy workers across cores 1 and 2
+    }
+    mutexUnlock(&prof_lock);
+    if (prio && !protected_thread) set_thread_prio_core(threadGetCurHandle(), prio, core);
+}
+
+void lx_mark_render_thread(void) {
+    if (!cur) return;
+    mutexLock(&prof_lock);
+    render_tid = cur->tid;
+    mutexUnlock(&prof_lock);
+    Handle h = threadGetCurHandle();
+    svcSetThreadPriority(h, 0x2A);
+    svcSetThreadCoreMask(h, 0, 0x7);
+}
+
+void lx_mark_audio_thread(void) {
+    if (!audio_thread_self) {
+        audio_thread_self = 1;
+        if (cur) {
+            mutexLock(&prof_lock);
+            audio_tid = cur->tid;
+            mutexUnlock(&prof_lock);
+        }
+        set_thread_prio_core(threadGetCurHandle(), 0x28, 1);
+    }
+}
+
+void lx_log_thread_cpu(u64 now) {
+    static u64 last_sample;
+    static InfoType tick_info;
+    if (!mutexTryLock(&prof_lock)) return;
+    u64 elapsed_ticks = now - last_sample;
+    last_sample = now;
+    TrackedThread top[5] = {0};
+    u64 total = 0, render = 0;
+    int sampled = 0, active = 0, render_sampled = 0;
+    Result last_error = 0;
+    for (int i = 0; i < PROF_MAX_THREADS; i++) {
+        TrackedThread *t = &prof_threads[i];
+        if (!t->handle) continue;
+        active++;
+        u64 ticks;
+        Result rc;
+        if (tick_info) {
+            rc = svcGetInfo(&ticks, tick_info, t->handle, TickCountInfo_Total);
+        } else {
+            rc = svcGetInfo(&ticks, InfoType_ThreadTickCount, t->handle, TickCountInfo_Total);
+            if (R_SUCCEEDED(rc)) {
+                tick_info = InfoType_ThreadTickCount;
+            } else {
+                rc = svcGetInfo(&ticks, InfoType_ThreadTickCountDeprecated, t->handle, TickCountInfo_Total);
+                if (R_SUCCEEDED(rc)) tick_info = InfoType_ThreadTickCountDeprecated;
+            }
+        }
+        if (R_FAILED(rc)) {
+            last_error = rc;
+            t->has_ticks = false;
+            continue;
+        }
+        bool comparable = t->has_ticks && ticks >= t->ticks;
+        u64 delta = comparable ? ticks - t->ticks : 0;
+        t->ticks = ticks;
+        t->has_ticks = true;
+        if (!comparable) continue;
+        sampled++;
+        total += delta;
+        if (t->tid == render_tid) {
+            render = delta;
+            render_sampled = 1;
+        }
+        for (size_t j = 0; j < sizeof top / sizeof top[0]; j++) {
+            if (delta <= top[j].ticks) continue;
+            memmove(&top[j + 1], &top[j], (sizeof top / sizeof top[0] - j - 1) * sizeof top[0]);
+            top[j] = *t;
+            top[j].ticks = delta;
+            break;
+        }
+    }
+    mutexUnlock(&prof_lock);
+
+    if (!sampled || !elapsed_ticks) {
+        if (R_FAILED(last_error)) lx_logf("cpu: thread ticks unavailable (%#x)\n", last_error);
+        return;
+    }
+    double percent = 100.0 / elapsed_ticks;
+    char hot[256] = "";
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof top / sizeof top[0] && top[i].tid; i++) {
+        const char *name = top[i].name[0] ? top[i].name : "unnamed";
+        int n = snprintf(hot + used, sizeof hot - used, "%s%d:%s %.1f%%",
+                         i ? ", " : "", top[i].tid, name, top[i].ticks * percent);
+        if (n < 0 || (size_t)n >= sizeof hot - used) break;
+        used += n;
+    }
+    char render_usage[32] = "n/a";
+    if (render_sampled) snprintf(render_usage, sizeof render_usage, "%.1f%%", render * percent);
+    lx_logf("cpu: tracked %.1f%%, render %s, sampled %d/%d, top [%s]\n",
+            total * percent, render_usage, sampled, active, hot);
 }
 // one entry per distinct (thread, call stack): pc plus up to PROF_DEPTH-1 return addresses from the frame chain
 #define PROF_DEPTH 8
@@ -109,6 +256,12 @@ static int readable(uint64_t p) {   // a frame record the paused thread's fp poi
     if (R_FAILED(svcQueryMemory(&mi, &pi, p))) return 0;
     return mi.type != MemType_Unmapped && (mi.perm & Perm_R) && p + 16 <= mi.addr + mi.size;
 }
+static int readable4(uint64_t p) {  // an instruction word at p: mapped, readable, 4 bytes
+    if (p & 3 || p < 0x8000000 || p >= 0x8000000000ull) return 0;
+    MemoryInfo mi; u32 pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, p))) return 0;
+    return mi.type != MemType_Unmapped && (mi.perm & Perm_R) && p + 4 <= mi.addr + mi.size;
+}
 static void profiler(void *arg) {
     (void)arg;
     u64 last = armGetSystemTick();
@@ -116,7 +269,7 @@ static void profiler(void *arg) {
         svcSleepThread(5000000);
         mutexLock(&prof_lock);
         for (int i = 0; i < PROF_MAX_THREADS; i++) {
-            Handle h = prof_threads[i];
+            Handle h = prof_threads[i].handle;
             if (!h || R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) continue;
             ThreadContext ctx;
             Result rc = svcGetThreadContext3(&ctx, h);
@@ -129,9 +282,13 @@ static void profiler(void *arg) {
             svcSetThreadActivity(h, ThreadActivity_Runnable);
             if (R_FAILED(rc)) continue;
             prof_samples++;
-            uint32_t at = *(volatile uint32_t *)ctx.pc.x, before = *(volatile uint32_t *)(ctx.pc.x - 4);
+            uint32_t at = 0, before = 0;
+            if (ctx.pc.x >= 4) {
+                if (readable4(ctx.pc.x)) at = *(volatile uint32_t *)ctx.pc.x;
+                if (readable4(ctx.pc.x - 4)) before = *(volatile uint32_t *)(ctx.pc.x - 4);
+            }
             if ((at & 0xffe0001f) == 0xd4000001 || (before & 0xffe0001f) == 0xd4000001) prof_idle++;
-            prof_hit(a, prof_tid[i]);
+            prof_hit(a, prof_threads[i].tid);
         }
         mutexUnlock(&prof_lock);
         if (armTicksToNs(armGetSystemTick() - last) > 10000000000ull) { prof_dump(); last = armGetSystemTick(); }
@@ -141,14 +298,14 @@ void lx_prof_start(void) {
     FILE *f = fopen(LX_ROOT "/profile", "r");
     if (!f) return;
     fclose(f);
-    prof_add(envGetMainThreadHandle(), 1);
     static Thread t;
     if (R_SUCCEEDED(threadCreate(&t, profiler, NULL, NULL, 0x8000, 0x2B, -2))) { threadStart(&t); lx_logf("profiler on\n"); }
 }
 
-static void reap(void) {
-    while (dead) {
-        LxThread *t = dead; dead = t->next;
+// Reap dead threads outside thr_lock: threadWaitForExit must never block another clone().
+static void reap_list(LxThread *list) {
+    while (list) {
+        LxThread *t = list; list = t->next;
         threadWaitForExit(&t->nx);
         threadClose(&t->nx);
         free(t);
@@ -193,11 +350,14 @@ int __lx_clone(int (*fn)(void *), void *stack, int flags, void *arg, int *ptid, 
     // no processes: fork/vfork (posix_spawn, popen) fail cleanly instead of running a child on our fd table
     if (!(flags & LX_CLONE_THREAD)) return -LX_ENOSYS;
     LxThread *t = calloc(1, sizeof *t);
+    if (!t) return -LX_ENOMEM;
     mutexLock(&thr_lock);
-    reap();
+    LxThread *reap_dead = dead;
+    dead = NULL;
     t->tid = next_tid++;
     int core = next_core++ % 3;
     mutexUnlock(&thr_lock);
+    reap_list(reap_dead);
     t->fn = fn; t->arg = arg; t->stack = stack;
     t->tls = (flags & LX_CLONE_SETTLS) ? tls : NULL;
     t->ctid = (flags & LX_CLONE_CHILD_CLEARTID) ? ctid : NULL;
@@ -213,7 +373,10 @@ int __lx_clone(int (*fn)(void *), void *stack, int flags, void *arg, int *ptid, 
     return t->tid;
 }
 
-void lx_thread_init_main(void) { cur = &main_thread; }
+void lx_thread_init_main(void) {
+    cur = &main_thread;
+    prof_add(envGetMainThreadHandle(), main_thread.tid);
+}
 
 static LxThread *self(void) {
     if (!cur) {  // a Horizon-side thread calling into Java code
@@ -287,13 +450,44 @@ long lx_sys_thread(long n, long a, long b, long c, long d, long e, long f, int *
     case LX_getppid: return 0;
     case LX_set_tid_address: self()->ctid = (int *)a; return self()->tid;
     case LX_getuid: case LX_geteuid: case LX_getgid: case LX_getegid: return 0;
-    case LX_set_robust_list: case LX_rt_sigaction: case LX_rt_sigprocmask: case LX_sigaltstack: case LX_prctl:
+    case LX_prctl:
+        if (a == 15) record_thread_name((const char *)b);  // PR_SET_NAME
+        return 0;
+    case LX_set_robust_list: case LX_rt_sigaction: case LX_rt_sigprocmask: case LX_sigaltstack:
     case LX_sched_setaffinity:
         if (n == LX_rt_sigaction && d == 8 && c) memset((void *)c, 0, 32);  // old action: SIG_DFL
         if (n == LX_rt_sigprocmask && c) memset((void *)c, 0, d);
         return 0;
     case LX_rseq: return -LX_ENOSYS;
-    case 118: case 119: case 140: return 0;                  // sched_setparam/setscheduler, setpriority: accepted, ignored
+    case 118: case 119: return 0;                            // sched_setparam/setscheduler: accepted, ignored
+    case 140: {                                              // setpriority(PRIO_PROCESS, who, nice)
+        if (a != 0) return 0;
+        int self = b == 0 || (cur && b == cur->tid);
+        Handle target = self ? threadGetCurHandle() : 0;
+        int target_tid = self && cur ? cur->tid : 0;
+        mutexLock(&prof_lock);
+        if (!self) {
+            for (int i = 0; i < PROF_MAX_THREADS; i++) {
+                if (prof_threads[i].handle && prof_threads[i].tid == (int)b) {
+                    target = prof_threads[i].handle;
+                    target_tid = prof_threads[i].tid;
+                    break;
+                }
+            }
+        }
+        int protected_thread = (target && (target_tid == render_tid || target_tid == audio_tid)) ||
+                               (self && audio_thread_self);
+        mutexUnlock(&prof_lock);
+        if (!target || protected_thread) return 0;           // never demote render/audio
+        int nice = (int)c;
+        if (nice < -20) nice = -20;
+        if (nice > 19) nice = 19;
+        int prio = 0x2C + nice / 2;
+        if (prio < 0x29) prio = 0x29;
+        if (prio > 0x37) prio = 0x37;
+        svcSetThreadPriority(target, (u32)prio);
+        return 0;
+    }
     case 120: return 0;                                     // sched_getscheduler: SCHED_OTHER
     case 121: if (b) *(int *)b = 0; return 0;               // sched_getparam
     case 125: return a == 0 ? 0 : 99;                       // sched_get_priority_max
@@ -381,7 +575,6 @@ long lx_sys_thread(long n, long a, long b, long c, long d, long e, long f, int *
     }
     case LX_getrandom: randomGet((void *)a, b); return b;
     case LX_umask: return 022;
-    case LX_socket: return -LX_EAFNOSUPPORT;  // TODO: map onto libnx BSD sockets for multiplayer
     }
     *handled = 0;
     return 0;

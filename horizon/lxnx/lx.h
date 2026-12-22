@@ -19,7 +19,10 @@ enum {
     LX_sigaltstack = 132, LX_rt_sigaction = 134, LX_rt_sigprocmask = 135, LX_times = 153, LX_uname = 160,
     LX_getrlimit = 163, LX_getrusage = 165, LX_umask = 166, LX_prctl = 167, LX_gettimeofday = 169,
     LX_getpid = 172, LX_getppid = 173, LX_getuid = 174, LX_geteuid = 175, LX_getgid = 176, LX_getegid = 177,
-    LX_gettid = 178, LX_sysinfo = 179, LX_socket = 198, LX_brk = 214, LX_munmap = 215, LX_mremap = 216,
+    LX_gettid = 178, LX_sysinfo = 179, LX_socket = 198, LX_bind = 200, LX_listen = 201, LX_accept = 202,
+    LX_connect = 203, LX_getsockname = 204, LX_getpeername = 205, LX_sendto = 206, LX_recvfrom = 207,
+    LX_setsockopt = 208, LX_getsockopt = 209, LX_shutdown = 210, LX_sendmsg = 211, LX_recvmsg = 212,
+    LX_accept4 = 242, LX_brk = 214, LX_munmap = 215, LX_mremap = 216,
     LX_mmap = 222, LX_mprotect = 226, LX_msync = 227, LX_mlock = 228, LX_madvise = 233, LX_prlimit64 = 261,
     LX_renameat2 = 276, LX_getrandom = 278, LX_membarrier = 283, LX_statx = 291, LX_rseq = 293,
     LX_dup = 23, LX_dup3 = 24, LX_mincore = 232,
@@ -29,8 +32,13 @@ enum {
 enum {
     LX_EPERM = 1, LX_ENOENT = 2, LX_EINTR = 4, LX_EIO = 5, LX_EBADF = 9, LX_EAGAIN = 11, LX_ENOMEM = 12,
     LX_EACCES = 13, LX_EFAULT = 14, LX_EEXIST = 17, LX_ENOTDIR = 20, LX_EISDIR = 21, LX_EINVAL = 22,
-    LX_EMFILE = 24, LX_ENOTTY = 25, LX_ENOSPC = 28, LX_ESPIPE = 29, LX_ERANGE = 34, LX_ENOSYS = 38,
-    LX_ENOTEMPTY = 39, LX_ETIMEDOUT = 110, LX_EAFNOSUPPORT = 97, LX_EOPNOTSUPP = 95,
+    LX_EMFILE = 24, LX_ENOTTY = 25, LX_ENOSPC = 28, LX_ESPIPE = 29, LX_EPIPE = 32, LX_ERANGE = 34,
+    LX_ENOSYS = 38, LX_ENOTEMPTY = 39, LX_ENOTSOCK = 88, LX_EDESTADDRREQ = 89, LX_EMSGSIZE = 90,
+    LX_EPROTOTYPE = 91, LX_ENOPROTOOPT = 92, LX_EPROTONOSUPPORT = 93, LX_EOPNOTSUPP = 95,
+    LX_EAFNOSUPPORT = 97, LX_EADDRINUSE = 98, LX_EADDRNOTAVAIL = 99, LX_ENETDOWN = 100,
+    LX_ENETUNREACH = 101, LX_ECONNABORTED = 103, LX_ECONNRESET = 104, LX_ENOBUFS = 105,
+    LX_EISCONN = 106, LX_ENOTCONN = 107, LX_ETIMEDOUT = 110, LX_ECONNREFUSED = 111,
+    LX_EHOSTUNREACH = 113, LX_EALREADY = 114, LX_EINPROGRESS = 115,
 };
 
 // --- flags ---
@@ -91,13 +99,31 @@ struct lx_timespec { int64_t tv_sec, tv_nsec; };
 #ifndef LX_ROOT
 #define LX_ROOT "sdmc:/mc"           // Linux "/" lives here on the SD card (per app: -DLX_ROOT=...)
 #endif
-#define LX_MAIN_STACK (64u << 20)     // Java main thread stack
+#define LX_MAIN_STACK (8u << 20)      // Java main thread stack (8 MiB saves 56 MiB of physical RAM)
 
 extern FILE *lx_log;
 void lx_logf(const char *fmt, ...);
 void lx_log_write(const void *buf, size_t n);
 void lx_log_flush(void);
 _Noreturn void lx_fatal(const char *fmt, ...);
+
+void lx_record_swap(u64 start, u64 end);
+void lx_log_thread_cpu(u64 now);
+void lx_mark_render_thread(void);
+void lx_mark_audio_thread(void);
+void lx_set_cpu_boost(int fast_load);
+extern int lx_perf_enabled;
+extern int lx_game_height;
+extern int lx_glthread_enabled;
+extern int lx_gyro_invert_y;
+extern int lx_padkbm_mode;
+extern int lx_padpos_enabled;
+extern int lx_audio_enabled;
+extern int lx_vsync_mode;
+extern int lx_dxt_mode;
+extern int lx_dxt_auto_enabled;
+void lx_load_launcher_config(void);
+void lx_recover_options(void);
 
 long lx_sys_mem(long n, long a, long b, long c, long d, long e, long f, int *handled);
 long lx_sys_fs(long n, long a, long b, long c, long d, long e, long f, int *handled);
