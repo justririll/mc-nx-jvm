@@ -1021,6 +1021,7 @@ static long sys_epoll_pwait(int epfd, uint8_t *evs, int max, long timeout) {
     Fd *e0 = get(epfd);
     if (!e0 || e0->kind != FD_EPOLL || max <= 0) return -LX_EINVAL;
     u64 dl = deadline_ms(timeout);
+    int ebdf_retry = 0;
     for (;;) {
         struct { int fd; uint32_t events; uint64_t data; } w[MAX_WATCH];
         struct pollfd sp[MAX_WATCH];
@@ -1066,6 +1067,11 @@ static long sys_epoll_pwait(int epfd, uint8_t *evs, int max, long timeout) {
         }
         mutexUnlock(&poll_lock);
         int pr = poll(sp, (nfds_t)ns, 0);
+        if (pr < 0 && errno == EBADF) {
+            if (++ebdf_retry > 8) return -LX_EBADF;
+            continue;
+        }
+        if (pr >= 0) ebdf_retry = 0;
         if (pr < 0 && errno != EINTR) return lx_err();
         if (pr > 0) {
             for (int j = 0; j < ns; j++) {
@@ -1087,6 +1093,11 @@ static long sys_epoll_pwait(int epfd, uint8_t *evs, int max, long timeout) {
         if (expired) return 0;
         for (int j = 0; j < ns; j++) sp[j].revents = 0;
         int pr2 = poll(sp, (nfds_t)ns, slice);
+        if (pr2 < 0 && errno == EBADF) {
+            if (++ebdf_retry > 8) return -LX_EBADF;
+            continue;
+        }
+        if (pr2 >= 0) ebdf_retry = 0;
         if (pr2 < 0 && errno != EINTR) return lx_err();
     }
 }
@@ -1111,6 +1122,7 @@ static long sys_ppoll(uint8_t *pfds, long nfds, const int64_t *ts) {
         return -LX_ENOMEM;
     }
     long ret;
+    int ebdf_retry = 0;
     for (;;) {
         int ns = 0, has_inproc = 0;
         mutexLock(&poll_lock);
@@ -1145,6 +1157,11 @@ static long sys_ppoll(uint8_t *pfds, long nfds, const int64_t *ts) {
         }
         mutexUnlock(&poll_lock);
         int pr = poll(sp, (nfds_t)ns, 0);
+        if (pr < 0 && errno == EBADF) {
+            if (++ebdf_retry > 8) { ret = -LX_EBADF; break; }
+            continue;
+        }
+        if (pr >= 0) ebdf_retry = 0;
         if (pr < 0 && errno != EINTR) { ret = lx_err(); break; }
         if (pr > 0) {
             for (int j = 0; j < ns; j++) {
@@ -1164,6 +1181,11 @@ static long sys_ppoll(uint8_t *pfds, long nfds, const int64_t *ts) {
         if (expired) { ret = 0; break; }
         for (int j = 0; j < ns; j++) sp[j].revents = 0;
         int pr2 = poll(sp, (nfds_t)ns, slice);
+        if (pr2 < 0 && errno == EBADF) {
+            if (++ebdf_retry > 8) { ret = -LX_EBADF; break; }
+            continue;
+        }
+        if (pr2 >= 0) ebdf_retry = 0;
         if (pr2 < 0 && errno != EINTR) { ret = lx_err(); break; }
     }
     free(sp); free(smap); free(srev); free(sev);
@@ -1207,6 +1229,22 @@ static long do_close(long fd) {
     }
     memset(f, 0, sizeof *f);   // detach atomically so alloc_fd can reuse the slot safely
     mutexUnlock(&fd_lock);
+    mutexLock(&poll_lock);
+    int woke = 0;
+    for (int i = 0; i < MAXFD; i++) {
+        if (fds[i].kind != FD_EPOLL || !fds[i].po) continue;
+        PollObj *o = fds[i].po;
+        for (int j = 0; j < o->nw; ) {
+            if (o->w[j].fd == fd) {
+                o->w[j] = o->w[--o->nw];
+                woke = 1;
+            } else {
+                j++;
+            }
+        }
+    }
+    if (woke) poll_wake();
+    mutexUnlock(&poll_lock);
     if (c.path && strstr(c.path, ".db")) lx_logf("close(%ld) %s\n", fd, c.path);   // debug
     if (c.kind == FD_FILE && last) close(c.nfd);
     if (c.kind == FD_SOCK && last) close(c.nfd);
@@ -1216,6 +1254,101 @@ static long do_close(long fd) {
     if (c.po) pobj_unref(&c);
     free(c.path);
     return 0;
+}
+
+static int dup_into_slot(Fd *fp, int nfd) {
+    if (fp->kind == FD_DSP) return -LX_EINVAL;
+    char *pathcopy = fp->path ? strdup(fp->path) : NULL;
+    if (fp->path && !pathcopy) return -LX_ENOMEM;
+    char *memcopy = NULL;
+    if (fp->kind == FD_MEM && fp->mem && fp->memlen) {
+        memcopy = malloc(fp->memlen);
+        if (!memcopy) { free(pathcopy); return -LX_ENOMEM; }
+        memcpy(memcopy, fp->mem, fp->memlen);
+    }
+    DIR *dircopy = NULL;
+    if (fp->kind == FD_DIR) {
+        if (!fp->path) { free(pathcopy); free(memcopy); return -LX_EBADF; }
+        char hp[1100];
+        host(fp->path, hp, sizeof hp);
+        dircopy = opendir(hp);
+        if (!dircopy) {
+            int e = lx_err();
+            free(pathcopy); free(memcopy);
+            return (int)e;
+        }
+    }
+    mutexLock(&fd_lock);
+    Fd *g = &fds[nfd];
+    struct Shared *sh = NULL;
+    if (fp->kind == FD_FILE || fp->kind == FD_SOCK) {
+        if (!fp->sh) {
+            fp->sh = calloc(1, sizeof *fp->sh);
+            if (fp->sh) fp->sh->refs = 1;
+        }
+        if (!fp->sh) {
+            mutexUnlock(&fd_lock);
+            free(pathcopy); free(memcopy);
+            if (dircopy) closedir(dircopy);
+            return -LX_ENOMEM;
+        }
+        if (!fp->sh->refs) fp->sh->refs = 1;
+        fp->sh->refs++;
+        sh = fp->sh;
+    }
+    memset(g, 0, sizeof *g);
+    g->kind = fp->kind;
+    g->flags = fp->flags;
+    g->path = pathcopy;
+    g->path_hash = fp->path_hash;
+    g->tn = fp->tn;
+    g->titer = fp->titer;
+    g->pos = fp->pos;
+    g->mem = memcopy;
+    g->memlen = memcopy ? fp->memlen : 0;
+    g->dir = dircopy;
+    if (fp->kind == FD_FILE || fp->kind == FD_SOCK) {
+        g->nfd = fp->nfd;
+        g->sh = sh;
+    }
+    mutexUnlock(&fd_lock);
+    if (fp->po) {
+        mutexLock(&poll_lock);
+        g->po = fp->po;
+        g->po->refs++;
+        if (fp->kind == FD_PIPER) g->po->readers++;
+        if (fp->kind == FD_PIPEW) g->po->writers++;
+        mutexUnlock(&poll_lock);
+    }
+    return 0;
+}
+
+static long do_dup3(long oldfd, long newfd, int flags) {
+    if (flags & ~LX_O_CLOEXEC) return -LX_EINVAL;
+    if (oldfd == newfd) return -LX_EINVAL;
+    if (newfd < 0 || newfd >= MAXFD) return -LX_EBADF;
+    Fd *fp = get(oldfd);
+    if (!fp) return -LX_EBADF;
+    if (newfd < 3) return newfd;
+    mutexLock(&fd_lock);
+    int busy = fds[newfd].kind != FD_FREE;
+    mutexUnlock(&fd_lock);
+    if (busy) {
+        long rc = do_close(newfd);
+        if (rc < 0) return rc;
+    }
+    mutexLock(&fd_lock);
+    if (fds[newfd].kind != FD_FREE) { mutexUnlock(&fd_lock); return -LX_EBADF; }
+    fds[newfd].kind = fp->kind;
+    mutexUnlock(&fd_lock);
+    int rc = dup_into_slot(fp, newfd);
+    if (rc < 0) {
+        mutexLock(&fd_lock);
+        memset(&fds[newfd], 0, sizeof fds[newfd]);
+        mutexUnlock(&fd_lock);
+        return rc;
+    }
+    return newfd;
 }
 
 static long do_rw(long fd, void *buf, size_t n, int write_) {
@@ -1531,6 +1664,7 @@ long lx_sys_fs(long n, long a, long b, long c, long d, long e, long f, int *hand
         long total = 0;
         const struct { void *base; size_t len; } *iov = (void *)b;
         for (int i = 0; i < c; i++) {
+            if (iov[i].len == 0) continue;
             long r = do_rw(a, iov[i].base, iov[i].len, n == LX_writev);
             if (r < 0) return total ? total : r;
             total += r;
@@ -1581,51 +1715,14 @@ long lx_sys_fs(long n, long a, long b, long c, long d, long e, long f, int *hand
         if (!fp) return -LX_EBADF;
         switch (b) {
         case 0: case 1030: {  // F_DUPFD(_CLOEXEC)
-            if (fp->kind == FD_SOCK) {
-                int nfd = alloc_fd(FD_SOCK);
-                if (nfd < 0) return nfd;
-                Fd *g = &fds[nfd];
-                mutexLock(&fd_lock);
-                if (!fp->sh) {
-                    fp->sh = calloc(1, sizeof *fp->sh);
-                    if (fp->sh) fp->sh->refs = 1;
-                }
-                if (!fp->sh) { g->kind = FD_FREE; mutexUnlock(&fd_lock); return -LX_ENOMEM; }
-                fp->sh->refs++;
-                g->nfd = fp->nfd;
-                g->flags = fp->flags;
-                g->sh = fp->sh;
-                mutexUnlock(&fd_lock);
-                return nfd;
-            }
             int nfd = alloc_fd(fp->kind);
             if (nfd < 0) return nfd;
-            Fd *g = &fds[nfd];
-            g->flags = fp->flags; g->path = fp->path ? strdup(fp->path) : NULL; g->path_hash = fp->path_hash;
-            g->tn = fp->tn; g->titer = fp->titer; g->pos = fp->pos;
-            if (fp->kind == FD_FILE) {
+            int rc = dup_into_slot(fp, nfd);
+            if (rc < 0) {
                 mutexLock(&fd_lock);
-                if (!fp->sh) fp->sh = calloc(1, sizeof *fp->sh);
-                if (fp->sh) {
-                    if (!fp->sh->refs) fp->sh->refs = 1;
-                    fp->sh->refs++;
-                    g->sh = fp->sh;
-                    g->nfd = fp->nfd;
-                }
+                memset(&fds[nfd], 0, sizeof fds[nfd]);
                 mutexUnlock(&fd_lock);
-                if (!g->sh) {
-                    free(g->path); g->path = NULL;
-                    mutexLock(&fd_lock); g->kind = FD_FREE; mutexUnlock(&fd_lock);
-                    return -LX_ENOMEM;
-                }
-            }
-            if (fp->kind == FD_DIR) { char hp[1100]; host(fp->path, hp, sizeof hp); g->dir = opendir(hp); }
-            if (fp->po) {
-                mutexLock(&poll_lock);
-                g->po = fp->po; g->po->refs++;
-                if (fp->kind == FD_PIPER) g->po->readers++;
-                if (fp->kind == FD_PIPEW) g->po->writers++;
-                mutexUnlock(&poll_lock);
+                return rc;
             }
             return nfd;
         }
@@ -1642,6 +1739,7 @@ long lx_sys_fs(long n, long a, long b, long c, long d, long e, long f, int *hand
         }
     }
     case LX_dup: return lx_sys_fs(LX_fcntl, a, 0, 0, 0, 0, 0, handled);
+    case LX_dup3: return do_dup3(a, b, (int)c);
     case LX_ioctl: {
         Fd *fp = get(a);
         if (!fp) return -LX_EBADF;

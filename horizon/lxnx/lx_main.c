@@ -263,8 +263,14 @@ static void rotate_log(const char *path, const char *prev) {
 
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
+    setenv("NOUVEAU_HORIZON_BO_CACHE_MB", "32", 0);
     lx_fs_init();
-    Result sock_rc = socketInitializeDefault();
+    SocketInitConfig scfg = *socketGetDefaultInitConfig();
+    if (scfg.num_bsd_sessions < 8) scfg.num_bsd_sessions = 8;
+    if (scfg.tcp_tx_buf_max_size < 0x20000) scfg.tcp_tx_buf_max_size = 0x20000;
+    if (scfg.tcp_rx_buf_max_size < 0x20000) scfg.tcp_rx_buf_max_size = 0x20000;
+    Result sock_rc = socketInitialize(&scfg);
+    if (R_FAILED(sock_rc)) sock_rc = socketInitializeDefault();
     socket_inited = R_SUCCEEDED(sock_rc);
     appletSetAutoSleepDisabled(true);   // long installs / play sessions without input must not suspend us
     appletSetMediaPlaybackState(true);

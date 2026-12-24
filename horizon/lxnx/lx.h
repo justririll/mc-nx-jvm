@@ -122,6 +122,7 @@ extern int lx_audio_enabled;
 extern int lx_vsync_mode;
 extern int lx_dxt_mode;
 extern int lx_dxt_auto_enabled;
+extern int lx_gl_driver;
 void lx_load_launcher_config(void);
 void lx_recover_options(void);
 

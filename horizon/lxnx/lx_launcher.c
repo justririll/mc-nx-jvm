@@ -70,6 +70,7 @@ typedef struct {
     int gc_mode;
     int vsync_mode;
     int dxt_mode;
+    int gl_driver;
 } LauncherCfg;
 
 static McVer *all_vers = NULL;
@@ -121,6 +122,7 @@ static void save_cfg(void) {
     json_object_set_new(j, "gc_mode", json_integer(cfg.gc_mode));
     json_object_set_new(j, "vsync_mode", json_integer(cfg.vsync_mode));
     json_object_set_new(j, "dxt_mode", json_integer(cfg.dxt_mode));
+    json_object_set_new(j, "gl_driver", json_integer(cfg.gl_driver));
     json_dump_file(j, CONFIG_PATH, JSON_INDENT(2));
     json_decref(j);
 }
@@ -142,6 +144,7 @@ void lx_load_launcher_config(void) {
     cfg.gc_mode = 0;
     cfg.vsync_mode = 0;
     cfg.dxt_mode = 0;
+    cfg.gl_driver = 0;
     json_error_t err;
     json_t *j = json_load_file(CONFIG_PATH, 0, &err);
     if (j) {
@@ -197,6 +200,11 @@ void lx_load_launcher_config(void) {
             int mode = (int)json_integer_value(jdx);
             if (mode >= 0 && mode <= 2) cfg.dxt_mode = mode;
         }
+        json_t *jgd = json_object_get(j, "gl_driver");
+        if (json_is_integer(jgd)) {
+            int mode = (int)json_integer_value(jgd);
+            if (mode >= 0 && mode <= 1) cfg.gl_driver = mode;
+        }
         json_decref(j);
     }
     lx_gyro_enabled = cfg.gyro_enabled;
@@ -209,6 +217,7 @@ void lx_load_launcher_config(void) {
     lx_audio_enabled = cfg.audio_enabled;
     lx_vsync_mode = cfg.vsync_mode;
     lx_dxt_mode = cfg.dxt_mode;
+    lx_gl_driver = cfg.gl_driver;
     lx_perf_enabled = cfg.perf_log || access(LX_ROOT "/perf", F_OK) == 0;
 }
 
@@ -1439,6 +1448,28 @@ static int process_libs(json_t *libs, char (*seen)[128], int *nseen, int max_see
     return 0;
 }
 
+static int query_max_lazy_hole_mb(void) {
+    u64 stack_lo = 0, stack_sz = 0;
+    if (R_FAILED(svcGetInfo(&stack_lo, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0)) ||
+        R_FAILED(svcGetInfo(&stack_sz, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0)) || !stack_sz)
+        return 0;
+    u64 stack_hi = stack_lo + stack_sz;
+    u64 best = 0, p = stack_lo;
+    while (p < stack_hi) {
+        MemoryInfo mi; u32 pi = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, p)) || !mi.size) break;
+        u64 next = mi.addr + mi.size;
+        if (next <= p) break;
+        if (mi.type == MemType_Unmapped) {
+            u64 a = mi.addr < stack_lo ? stack_lo : mi.addr;
+            u64 b = next > stack_hi ? stack_hi : next;
+            if (b > a && b - a > best) best = b - a;
+        }
+        p = next;
+    }
+    return (int)(best >> 20);
+}
+
 static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args, char *errbuf, size_t errcap) {
     char vjson_path[512], vjar_path[512];
     int legacy = !strcmp(v->id, "1.5.2");
@@ -1641,8 +1672,16 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
 
     // 4. Construct JVM + Minecraft argv
     int n = 0;
-    char xmx[32]; snprintf(xmx, sizeof xmx, "-Xmx%dm", cfg.ram_mb);
-    char xms[32]; snprintf(xms, sizeof xms, "-Xms%dm", cfg.ram_mb >= 896 ? 384 : 256);
+    int eff_ram_mb = cfg.ram_mb;
+    int hole_mb = query_max_lazy_hole_mb();
+    if (hole_mb >= 544 && eff_ram_mb + 16 > hole_mb) {
+        eff_ram_mb = (hole_mb - 16) & ~15;
+        if (eff_ram_mb < 512) eff_ram_mb = 512;
+        lx_logf("launcher: capped -Xmx %dm -> %dm to fit %d MiB lazy stack hole\n",
+                cfg.ram_mb, eff_ram_mb, hole_mb);
+    }
+    char xmx[32]; snprintf(xmx, sizeof xmx, "-Xmx%dm", eff_ram_mb);
+    char xms[32]; snprintf(xms, sizeof xms, "-Xms%dm", eff_ram_mb >= 640 ? 192 : 128);
     push_arg(out_argv, &n, max_args, strdup("/jre/bin/java"));
     push_arg(out_argv, &n, max_args, strdup("-Djava.home=/jre"));
     push_arg(out_argv, &n, max_args, strdup("-Djava.io.tmpdir=/tmp"));
@@ -1676,7 +1715,7 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         push_arg(out_argv, &n, max_args, strdup("-XX:+UseSerialGC"));
     }
     push_arg(out_argv, &n, max_args, strdup("-XX:MinHeapFreeRatio=20"));
-    push_arg(out_argv, &n, max_args, strdup("-XX:MaxHeapFreeRatio=60"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:MaxHeapFreeRatio=50"));
     push_arg(out_argv, &n, max_args, strdup("-XX:+UnlockExperimentalVMOptions"));
     push_arg(out_argv, &n, max_args, strdup("-XX:-VMContinuations"));
     if (lx_perf_enabled)
@@ -3265,13 +3304,14 @@ static void apply_runtime_cfg(void) {
     lx_audio_enabled = cfg.audio_enabled;
     lx_vsync_mode = cfg.vsync_mode;
     lx_dxt_mode = cfg.dxt_mode;
+    lx_gl_driver = cfg.gl_driver;
     lx_perf_enabled = cfg.perf_log || access(LX_ROOT "/perf", F_OK) == 0;
 }
 
 static const char *const settings_labels[] = {
     "Username", "JVM RAM", "Resolution", "Gyro Aim", "Gyro Sensitivity", "Gyro Invert Y",
     "Controller Mode", "Button Layout", "Mesa GLThread", "Perf & GC Logging", "Audio",
-    "VSync Mode", "GC Mode", "Texture DXT",
+    "VSync Mode", "GC Mode", "Texture DXT", "GL Driver",
     "Action: Apply CPU Preset (8 Render / 5 Sim)",
     "Action: Clear Asset Verify Cache (Repair on next launch)",
     "Action: Refresh Mojang Version Manifest"
@@ -3306,7 +3346,8 @@ static void settings_value(int row, char *out, size_t cap) {
         snprintf(out, cap, "%s", cfg.dxt_mode == 1 ? "Always On" :
                  cfg.dxt_mode == 2 ? "Off" : "Auto (Off w/ Iris)");
         break;
-    case 14: case 15: case 16: snprintf(out, cap, "Run"); break;
+    case 14: snprintf(out, cap, "%s", cfg.gl_driver == 1 ? "Zink (NVK)" : "NVC0 (Native)"); break;
+    case 15: case 16: case 17: snprintf(out, cap, "Run"); break;
     }
 }
 
@@ -3347,7 +3388,7 @@ static void open_settings_modal(int nifm_ok) {
                 if (r >= 0 && r < visible && idx >= 0 && idx < n_items &&
                     tx >= row_x && tx < row_x + row_w && ty >= ry && ty <= ry + tile_h) {
                     sel = idx;
-                    if (idx >= 1 && idx <= 13) {
+                    if (idx >= 1 && idx <= 14) {
                         if (pt_in(tx, ty, 760, ry + 4, 40, 30)) dir = -1;
                         else if (pt_in(tx, ty, 1110, ry + 4, 40, 30)) dir = 1;
                         else act = 1;
@@ -3451,7 +3492,12 @@ static void open_settings_modal(int nifm_ok) {
             if (d) { cfg.dxt_mode = (cfg.dxt_mode + d + 3) % 3; changed = 1; }
             break;
         }
-        case 14:
+        case 14: {
+            int d = dir ? dir : (act ? 1 : 0);
+            if (d) { cfg.gl_driver = (cfg.gl_driver + d + 2) % 2; changed = 1; }
+            break;
+        }
+        case 15:
             if (act) {
                 int rc = apply_cpu_profile();
                 snprintf(status, sizeof status, "%s", rc == 0 ?
@@ -3459,13 +3505,13 @@ static void open_settings_modal(int nifm_ok) {
                          "Could not apply CPU preset. Check options.txt and SD card space.");
             }
             break;
-        case 15:
+        case 16:
             if (act) {
                 int removed = clear_asset_verify_cache();
                 snprintf(status, sizeof status, "Cleared %d asset verify stamp%s.", removed, removed == 1 ? "" : "s");
             }
             break;
-        case 16:
+        case 17:
             if (act) {
                 render_progress_screen("Refresh Version Manifest", "Fetching version_manifest_v2.json...", 0, 0, 0, 0);
                 load_manifest(is_online(nifm_ok));
@@ -3499,8 +3545,8 @@ static void open_settings_modal(int nifm_ok) {
                 draw_rrect_outline(row_x, ry, row_w, tile_h, 10, RGB_SEL_BORDER, 255);
                 draw_rrect(row_x, ry + 4, 4, tile_h - 8, 2, RGB_SEL_ACCENT, 255);
             }
-            TTF_Font *lf = i <= 13 ? f_med : f_sm;
-            int ly = i <= 13 ? ry + 7 : ry + 10;
+            TTF_Font *lf = i <= 14 ? f_med : f_sm;
+            int ly = i <= 14 ? ry + 7 : ry + 10;
             draw_text_clipped(lf, settings_labels[i], 122, ly, 620, is_sel ? UI_WHITE : UI_TEXT);
 
             if (i == 0) {
@@ -3510,7 +3556,7 @@ static void open_settings_modal(int nifm_ok) {
                 char uval[64];
                 snprintf(uval, sizeof uval, "Edit  |  %.28s", cfg.username);
                 draw_text_clipped(f_sm, uval, 776, ry + 10, 358, UI_WHITE);
-            } else if (i >= 14) {
+            } else if (i >= 15) {
                 int pr = touch_pressed(&ts, 760, ry + 4, 390, 30);
                 draw_rrect(760, ry + 4, 390, 30, 15, pr ? 21 : 20, pr ? 128 : 83, pr ? 61 : 45, 255);
                 draw_rrect_outline(760, ry + 4, 390, 30, 15, RGB_CTA_BORDER, 255);
@@ -3533,7 +3579,11 @@ static void open_settings_modal(int nifm_ok) {
             char pg[64];
             int last = scroll + visible < n_items ? scroll + visible : n_items;
             snprintf(pg, sizeof pg, "Showing %d-%d of %d  |  Drag to scroll", scroll + 1, last, n_items);
-            draw_text_clipped(f_sm, pg, 106, 620, 700, UI_MUTED);
+            draw_text_clipped(f_sm, pg, 106, 620, 260, UI_MUTED);
+            if (sel == 14)
+                draw_text_clipped(f_sm,
+                                  "OpenGL backend: native NVC0 or Zink over NVK Vulkan (auto-falls back if unavailable)",
+                                  380, 620, 780, UI_MUTED);
         }
 
         // Footer chrome
@@ -3557,6 +3607,8 @@ int lx_launcher_run(char **out_argv, int max_args) {
     int nifm_ok = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
     int psm_ok = R_SUCCEEDED(psmInitialize());
     curl_global_init(CURL_GLOBAL_DEFAULT);
+    setenv("MESA_SWITCH_GL_DRIVER", "nvc0", 1);
+    unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         lx_logf("launcher: SDL_Init failed: %s\n", SDL_GetError());
@@ -3798,6 +3850,7 @@ int lx_launcher_run(char **out_argv, int max_args) {
             McVer *v = &all_vers[vis_idx[sel]];
             snprintf(cfg.selected_ver, sizeof cfg.selected_ver, "%s", v->id);
             save_cfg();
+            lx_gl_driver = cfg.gl_driver;
             char err[256] = "";
             int n = prepare_and_build_args(v, out_argv, max_args, err, sizeof err);
             if (n > 0) {

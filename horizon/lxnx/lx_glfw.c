@@ -59,6 +59,7 @@ int lx_padpos_enabled;   // 0 = Nintendo labels, 1 = Xbox positional
 int lx_vsync_mode;       // 0 = Game Default, 1 = Force OFF, 2 = Force 60Hz, 3 = Half 30Hz
 int lx_dxt_mode;         // 0 = Auto, 1 = Always On, 2 = Off
 int lx_dxt_auto_enabled = 1;
+int lx_gl_driver;        // 0 = NVC0 (Native), 1 = Zink (NVK)
 
 static int vsync_effective_interval(int requested) {
     switch (lx_vsync_mode) {
@@ -133,13 +134,42 @@ static Win *glfwCreateWindow(int w, int h, const char *title, void *monitor, voi
     mkdir(LX_ROOT "/shader_cache", 0777);
     setenv("MESA_SHADER_CACHE_DIR", LX_ROOT "/shader_cache", 1);
     if (!debug) setenv("MESA_NO_ERROR", "1", 0);
-    if (lx_glthread_enabled || access(LX_ROOT "/glthread", F_OK) == 0) {
+    int want_glthread = lx_glthread_enabled || access(LX_ROOT "/glthread", F_OK) == 0;
+    setenv("MESA_SWITCH_GLTHREAD", want_glthread ? "1" : "0", 1);
+    setenv("mesa_glthread", want_glthread ? "true" : "false", 1);
+    if (want_glthread) {
         setenv("GALLIUM_THREAD", "1", 1);
-        setenv("mesa_glthread", "true", 1);
-        lx_logf("glfw: Mesa GALLIUM_THREAD/glthread enabled\n");
+        lx_logf("glfw: Mesa GLThread enabled\n");
+    } else {
+        unsetenv("GALLIUM_THREAD");
+        lx_logf("glfw: Mesa GLThread disabled\n");
+    }
+    int want_zink = (lx_gl_driver == 1) || (access(LX_ROOT "/zink", F_OK) == 0);
+    if (want_zink) {
+        setenv("MESA_SWITCH_GL_DRIVER", "zink", 1);
+        setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
+        lx_logf("glfw: requesting Zink (NVK) GL driver\n");
+    } else {
+        setenv("MESA_SWITCH_GL_DRIVER", "nvc0", 1);
+        unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
     }
     dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (!dpy || !eglInitialize(dpy, NULL, NULL)) { lx_logf("glfw: eglInitialize failed %#x\n", eglGetError()); return NULL; }
+    if (!dpy || !eglInitialize(dpy, NULL, NULL)) {
+        EGLint err = eglGetError();
+        if (want_zink) {
+            lx_logf("glfw: Zink (NVK) eglInitialize failed (%#x), falling back to NVC0\n", err);
+            setenv("MESA_SWITCH_GL_DRIVER", "nvc0", 1);
+            unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
+            dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+            if (!dpy || !eglInitialize(dpy, NULL, NULL)) {
+                lx_logf("glfw: eglInitialize NVC0 fallback failed %#x\n", eglGetError());
+                return NULL;
+            }
+        } else {
+            lx_logf("glfw: eglInitialize failed %#x\n", err);
+            return NULL;
+        }
+    }
     eglBindAPI(EGL_OPENGL_API);
     EGLConfig cfg; EGLint n;
     static const EGLint attrs[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
@@ -198,6 +228,17 @@ static void glfwMakeContextCurrent(Win *w) {
     else if (w) {
         lx_mark_render_thread();
         gl_debug_on();
+        static int gl_info_logged;
+        if (!gl_info_logged) {
+            gl_info_logged = 1;
+            const unsigned char *(*getstr)(unsigned) = (void *)eglGetProcAddress("glGetString");
+            if (getstr) {
+                const unsigned char *rend = getstr(0x1F01);
+                const unsigned char *vers = getstr(0x1F02);
+                lx_logf("glfw: GL_RENDERER %s | GL_VERSION %s\n",
+                        rend ? (const char *)rend : "?", vers ? (const char *)vers : "?");
+            }
+        }
         if (lx_vsync_mode >= 1 && lx_vsync_mode <= 3) {
             int iv = vsync_effective_interval(0);
             if (!eglSwapInterval(dpy, iv))
@@ -392,12 +433,14 @@ static void teximage2d(GLenum_ t, GLint_ lvl, GLint_ ifmt, GLsizei_ w, GLsizei_ 
         }
     }
     // compressed internal formats (S3TC, sRGB S3TC) get compressed by the driver
-    int dxt = (ifmt >= 0x83F0 && ifmt <= 0x83F3) || (ifmt >= 0x8C4C && ifmt <= 0x8C4F);
-    if (dxt) {
-        int bpp4 = ifmt == 0x83F0 || ifmt == 0x83F1 || ifmt == 0x8C4C || ifmt == 0x8C4D;
-        tex_dxt += (unsigned long)w * h / (bpp4 ? 2 : 1);
-    } else tex_raw += (unsigned long)w * h * 4;
-    tex_count++;
+    if (t != 0x8064) {   // GL_PROXY_TEXTURE_2D: size probes, not real allocations
+        int dxt = (ifmt >= 0x83F0 && ifmt <= 0x83F3) || (ifmt >= 0x8C4C && ifmt <= 0x8C4F);
+        if (dxt) {
+            int bpp4 = ifmt == 0x83F0 || ifmt == 0x83F1 || ifmt == 0x8C4C || ifmt == 0x8C4D;
+            tex_dxt += (unsigned long)w * h / (bpp4 ? 2 : 1);
+        } else tex_raw += (unsigned long)w * h * 4;
+        tex_count++;
+    }
     real_teximage2d(t, lvl, ifmt, w, h, b, fmt, ty, px);
 }
 static void compressed2d(GLenum_ t, GLint_ lvl, GLenum_ ifmt, GLsizei_ w, GLsizei_ h, GLint_ b, GLsizei_ size, const void *d) {
