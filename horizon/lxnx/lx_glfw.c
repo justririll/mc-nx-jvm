@@ -378,15 +378,24 @@ static volatile unsigned long tex_raw, tex_dxt, tex_count;
 typedef struct { unsigned tex; GLsizei_ w, h; GLint_ dxt_fmt; } DxtSlot;
 static DxtSlot dxt_slots[32];
 static unsigned dxt_next;
+static int dxt_active_count;
 static DxtSlot *dxt_find(unsigned tex) {
     for (int i = 0; i < 32; i++)
         if (dxt_slots[i].tex == tex && dxt_slots[i].dxt_fmt) return &dxt_slots[i];
     return NULL;
 }
+static void dxt_clear(DxtSlot *slot) {
+    if (slot && slot->dxt_fmt) {
+        slot->w = slot->h = 0;
+        slot->dxt_fmt = 0;
+        dxt_active_count--;
+    }
+}
 static DxtSlot *dxt_alloc(unsigned tex) {
     DxtSlot *slot = dxt_find(tex);
     if (!slot) {
         slot = &dxt_slots[dxt_next++ & 31];
+        if (slot->dxt_fmt) dxt_active_count--;
         memset(slot, 0, sizeof *slot);
         slot->tex = tex;
     }
@@ -402,33 +411,35 @@ static void teximage2d(GLenum_ t, GLint_ lvl, GLint_ ifmt, GLsizei_ w, GLsizei_ 
     if (ifmt == 0x84EE) ifmt = 0x83F3;        // GL_COMPRESSED_RGBA -> COMPRESSED_RGBA_S3TC_DXT5
     else if (ifmt == 0x84ED) ifmt = 0x83F0;   // GL_COMPRESSED_RGB -> COMPRESSED_RGB_S3TC_DXT1
     else if (auto_dxt && t == 0x0DE1) {
-        int pbo = 0, bound_tex = 0;
-        void (*getiv)(unsigned, int *) = get_gl_getiv();
-        if (getiv) { getiv(0x88EF, &pbo); getiv(0x8069, &bound_tex); }
-        if (pbo != 0) {
-            if (lvl == 0) {
-                DxtSlot *old = dxt_find((unsigned)bound_tex);
-                if (old) { old->w = old->h = 0; old->dxt_fmt = 0; }
-            }
-        } else if (lvl == 0) {
+        int big = 0, rgba = 0, rgb = 0;
+        if (lvl == 0) {
             // Safely compress large static 2D uploads (+ matching mip levels): RGBA8 -> DXT5, opaque RGB8 -> DXT1.
-            int big = px != NULL && w >= 64 && h >= 64 && (w & 3) == 0 && (h & 3) == 0;
-            int rgba = big && (ifmt == 0x8058 || ifmt == 0x1908) && fmt == 0x1908 && ty == 0x1401;
-            int rgb = big && (ifmt == 0x1907 || ifmt == 0x8051) && fmt == 0x1907 && ty == 0x1401;
-            if (rgba || rgb) {
-                ifmt = rgb ? 0x83F0 : 0x83F3;
-                DxtSlot *slot = dxt_alloc((unsigned)bound_tex);
-                slot->w = w; slot->h = h; slot->dxt_fmt = ifmt;
+            big = px != NULL && w >= 64 && h >= 64 && (w & 3) == 0 && (h & 3) == 0;
+            rgba = big && (ifmt == 0x8058 || ifmt == 0x1908) && fmt == 0x1908 && ty == 0x1401;
+            rgb = big && (ifmt == 0x1907 || ifmt == 0x8051) && fmt == 0x1907 && ty == 0x1401;
+        }
+        if ((lvl == 0 && (rgba || rgb)) || dxt_active_count > 0) {
+            int pbo = 0, bound_tex = 0;
+            void (*getiv)(unsigned, int *) = get_gl_getiv();
+            if (getiv) { getiv(0x88EF, &pbo); getiv(0x8069, &bound_tex); }
+            if (pbo != 0) {
+                if (lvl == 0) dxt_clear(dxt_find((unsigned)bound_tex));
+            } else if (lvl == 0) {
+                if (rgba || rgb) {
+                    ifmt = rgb ? 0x83F0 : 0x83F3;
+                    DxtSlot *slot = dxt_alloc((unsigned)bound_tex);
+                    if (slot->dxt_fmt == 0) dxt_active_count++;
+                    slot->w = w; slot->h = h; slot->dxt_fmt = ifmt;
+                } else {
+                    dxt_clear(dxt_find((unsigned)bound_tex));
+                }
             } else {
-                DxtSlot *old = dxt_find((unsigned)bound_tex);
-                if (old) { old->w = old->h = 0; old->dxt_fmt = 0; }
-            }
-        } else {
-            DxtSlot *slot = dxt_find((unsigned)bound_tex);
-            if (slot && slot->w > 0) {
-                GLsizei_ ew = slot->w >> lvl; if (ew < 1) ew = 1;
-                GLsizei_ eh = slot->h >> lvl; if (eh < 1) eh = 1;
-                if (w == ew && h == eh) ifmt = slot->dxt_fmt;
+                DxtSlot *slot = dxt_find((unsigned)bound_tex);
+                if (slot && slot->w > 0) {
+                    GLsizei_ ew = slot->w >> lvl; if (ew < 1) ew = 1;
+                    GLsizei_ eh = slot->h >> lvl; if (eh < 1) eh = 1;
+                    if (w == ew && h == eh) ifmt = slot->dxt_fmt;
+                }
             }
         }
     }
@@ -542,6 +553,14 @@ static void update_pad(void) {
         int was = pad_present[i];
         pad_present[i] = i == 0 || padIsConnected(&pads[i]);
         if (was != pad_present[i]) { lx_logf("pad %d %s\n", i + 1, pad_present[i] ? "connected" : "disconnected"); if (cb.joystick) cb.joystick(i, pad_present[i] ? 0x40001 : 0x40002); }
+        if (i > 0 && !pad_present[i]) {
+            if (was) {
+                memset(gp_buttons[i], 0, sizeof gp_buttons[i]);
+                memset(gp_axes[i], 0, sizeof gp_axes[i]);
+                gp_hat[i][0] = 0;
+            }
+            continue;
+        }
         u64 pb = pad_present[i] ? padGetButtons(&pads[i]) : 0;
         for (int k = 0; k < 15; k++) gp_buttons[i][k] = map[k] && (pb & map[k]) ? 1 : 0;
         HidAnalogStickState l = padGetStickPos(&pads[i], 0), r = padGetStickPos(&pads[i], 1);
@@ -707,6 +726,7 @@ static double poll_gyro_dt_yaw_pitch(double dt, double *out_dyaw, double *out_dp
 static void pad_kbm(void) {
     static u64 last_tick;
     static int down_chord_used;
+    static int was_ingame = -1;
     u64 now = armGetSystemTick();
     double dt = last_tick ? armTicksToNs(now - last_tick) / 1e9 : 0;
     if (dt > 0.1) dt = 0.1;
@@ -758,7 +778,9 @@ static void pad_kbm(void) {
     } else {
         // nothing stays held into a menu, except keys that menus read too (re-pressing E while X is still down would
         // close the inventory X just opened, over and over)
-        for (int k = 0; k < 512; k++) if (pad_keys[k] && k != K_ESC && k != K_LSHIFT && k != K_E) key_event(k, 0);
+        if (was_ingame != 0) {
+            for (int k = 0; k < 512; k++) if (pad_keys[k] && k != K_ESC && k != K_LSHIFT && k != K_E) key_event(k, 0);
+        }
         button_event(2, 0);
         double dz = 0.15, speed = 700.0 * ((double)H / 720.0) * dt;
         double mx = fabs(lx) > dz ? lx : fabs(rx) > dz ? rx : 0, my = fabs(ly) > dz ? ly : fabs(ry) > dz ? ry : 0;
@@ -781,6 +803,7 @@ static void pad_kbm(void) {
     }
     key_event(K_E, !!(b & HidNpadButton_X) && !(ingame && down_held));
     if (ingame) key_event(K_ESC, !!(b & HidNpadButton_Plus));
+    was_ingame = ingame;
 }
 
 static void glfwPollEvents(void) {
@@ -837,18 +860,23 @@ static void glfwPollEvents(void) {
         }
     }
     // keyboard
+    static int kb_any_down;
     HidKeyboardState ks;
     if (hidGetKeyboardStates(&ks, 1)) {
-        int shift = (ks.modifiers & HidKeyboardModifier_Shift) != 0;
-        for (int u = 0; u < 256; u++) {
-            int k = hid_to_glfw(u);
-            if (k < 0) continue;
-            int down = (ks.keys[u / 64] >> (u % 64)) & 1;
-            if (down == kb_keys[k]) continue;
-            kb_keys[k] = down;
-            key_update(k, u, shift);
-            int c = glfw_to_char(k, shift);
-            if (down && c && cb.chr) cb.chr(&win, c);
+        u64 any = ks.keys[0] | ks.keys[1] | ks.keys[2] | ks.keys[3];
+        if (any || kb_any_down) {
+            int shift = (ks.modifiers & HidKeyboardModifier_Shift) != 0;
+            for (int u = 0; u < 256; u++) {
+                int k = hid_to_glfw(u);
+                if (k < 0) continue;
+                int down = (ks.keys[u / 64] >> (u % 64)) & 1;
+                if (down == kb_keys[k]) continue;
+                kb_keys[k] = down;
+                key_update(k, u, shift);
+                int c = glfw_to_char(k, shift);
+                if (down && c && cb.chr) cb.chr(&win, c);
+            }
+            kb_any_down = (any != 0);
         }
     }
 }

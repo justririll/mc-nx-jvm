@@ -114,8 +114,12 @@ static long writei(Pcm *p, const void *buf, unsigned long frames) {
                 }
         } else {
             const s16 *src = (const s16 *)buf + done * p->hw.channels;
-            for (unsigned long i = 0; i < n; i++)
-                for (int c = 0; c < 2; c++) dst[i * 2 + c] = src[i * p->hw.channels + (c < p->hw.channels ? c : 0)];
+            if (p->hw.format == FMT_S16_LE && p->hw.channels == 2) {
+                memcpy(dst, src, n * 4);
+            } else {
+                for (unsigned long i = 0; i < n; i++)
+                    for (int c = 0; c < 2; c++) dst[i * 2 + c] = src[i * p->hw.channels + (c < p->hw.channels ? c : 0)];
+            }
         }
         p->filled += n; done += n;
         if (p->filled == BUF_FRAMES) {

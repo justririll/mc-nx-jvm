@@ -188,7 +188,7 @@ void lx_load_launcher_config(void) {
         json_t *jgc = json_object_get(j, "gc_mode");
         if (json_is_integer(jgc)) {
             int mode = (int)json_integer_value(jgc);
-            if (mode >= 0 && mode <= 1) cfg.gc_mode = mode;
+            if (mode >= 0 && mode <= 2) cfg.gc_mode = mode;
         }
         json_t *jvs = json_object_get(j, "vsync_mode");
         if (json_is_integer(jvs)) {
@@ -1699,16 +1699,37 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
     }
     push_arg(out_argv, &n, max_args, strdup(xms));
     push_arg(out_argv, &n, max_args, strdup(xmx));
+    char aot_host[512];
+    snprintf(aot_host, sizeof aot_host, LX_ROOT "/aot/%s.aot", v->id);
+    if (access(aot_host, F_OK) == 0) {
+        char aot_arg[256];
+        snprintf(aot_arg, sizeof aot_arg, "-XX:AOTCache=/aot/%s.aot", v->id);
+        lx_logf("launcher: using AOT cache /aot/%s.aot\n", v->id);
+        push_arg(out_argv, &n, max_args, strdup(aot_arg));
+    }
     push_arg(out_argv, &n, max_args, strdup("-XX:NewRatio=2"));
     push_arg(out_argv, &n, max_args, strdup("-XX:SurvivorRatio=6"));
     push_arg(out_argv, &n, max_args, strdup("-XX:+UnlockDiagnosticVMOptions"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:+UnlockExperimentalVMOptions"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:+DisableExplicitGC"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:CICompilerCount=2"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:+UseSIMDForMemoryOps"));
+    push_arg(out_argv, &n, max_args, strdup("-XX:+OptimizeStringConcat"));
     push_arg(out_argv, &n, max_args, strdup("-XX:-ImplicitNullChecks"));
     push_arg(out_argv, &n, max_args, strdup("-XX:-UseFastJNIAccessors"));
     push_arg(out_argv, &n, max_args, strdup("-XX:-SegmentedCodeCache"));
     push_arg(out_argv, &n, max_args, strdup("-XX:ReservedCodeCacheSize=64m"));
     push_arg(out_argv, &n, max_args, strdup("-XX:-UseCompressedClassPointers"));
     push_arg(out_argv, &n, max_args, strdup("-XX:-UseCompactObjectHeaders"));
-    if (cfg.gc_mode == 1) {
+    if (cfg.gc_mode == 2) {
+        push_arg(out_argv, &n, max_args, strdup("-XX:+UseG1GC"));
+        push_arg(out_argv, &n, max_args, strdup("-XX:MaxGCPauseMillis=20"));
+        push_arg(out_argv, &n, max_args, strdup("-XX:G1HeapRegionSize=4m"));
+        push_arg(out_argv, &n, max_args, strdup("-XX:ConcGCThreads=1"));
+        push_arg(out_argv, &n, max_args, strdup("-XX:ParallelGCThreads=2"));
+        push_arg(out_argv, &n, max_args, strdup("-XX:+ParallelRefProcEnabled"));
+        push_arg(out_argv, &n, max_args, strdup("-XX:+UseStringDeduplication"));
+    } else if (cfg.gc_mode == 1) {
         push_arg(out_argv, &n, max_args, strdup("-XX:+UseParallelGC"));
         push_arg(out_argv, &n, max_args, strdup("-XX:ParallelGCThreads=2"));
     } else {
@@ -1716,7 +1737,6 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
     }
     push_arg(out_argv, &n, max_args, strdup("-XX:MinHeapFreeRatio=20"));
     push_arg(out_argv, &n, max_args, strdup("-XX:MaxHeapFreeRatio=50"));
-    push_arg(out_argv, &n, max_args, strdup("-XX:+UnlockExperimentalVMOptions"));
     push_arg(out_argv, &n, max_args, strdup("-XX:-VMContinuations"));
     if (lx_perf_enabled)
         push_arg(out_argv, &n, max_args, strdup("-Xlog:gc,safepoint=info:stdout:uptimemillis,tags"));
@@ -3341,7 +3361,10 @@ static void settings_value(int row, char *out, size_t cap) {
                  cfg.vsync_mode == 2 ? "Force 60Hz" :
                  cfg.vsync_mode == 3 ? "Half 30Hz (Shaders)" : "Game Default");
         break;
-    case 12: snprintf(out, cap, "%s", cfg.gc_mode == 1 ? "ParallelGC (2T Fast GC)" : "SerialGC (Low RAM)"); break;
+    case 12:
+        snprintf(out, cap, "%s", cfg.gc_mode == 1 ? "ParallelGC (2T)" :
+                 cfg.gc_mode == 2 ? "G1GC (Low Pause)" : "SerialGC (Low RAM)");
+        break;
     case 13:
         snprintf(out, cap, "%s", cfg.dxt_mode == 1 ? "Always On" :
                  cfg.dxt_mode == 2 ? "Off" : "Auto (Off w/ Iris)");
@@ -3484,7 +3507,7 @@ static void open_settings_modal(int nifm_ok) {
         }
         case 12: {
             int d = dir ? dir : (act ? 1 : 0);
-            if (d) { cfg.gc_mode = (cfg.gc_mode + d + 2) % 2; changed = 1; }
+            if (d) { cfg.gc_mode = (cfg.gc_mode + d + 3) % 3; changed = 1; }
             break;
         }
         case 13: {
@@ -3704,7 +3727,7 @@ int lx_launcher_run(char **out_argv, int max_args) {
 
         int activate = 0;
         int req_logs = 0, req_mods = 0, req_settings = 0, req_user = 0, req_fabric = 0;
-        int req_ram_next = 0, req_sens_next = 0, req_res_next = 0, req_gyro_toggle = 0;
+        int req_ram_next = 0, req_sens_next = 0, req_res_next = 0, req_gc_next = 0, req_gyro_toggle = 0;
 
         if (ts.tapped) {
             int tx = ts.tap_x, ty = ts.tap_y;
@@ -3735,11 +3758,12 @@ int lx_launcher_run(char **out_argv, int max_args) {
             if (touch_tapped(&ts, 1027, 286, 203, 44)) req_fabric = 1;
             if (touch_tapped(&ts, 812, 342, 203, 44)) req_settings = 1;
             if (touch_tapped(&ts, 1027, 342, 203, 44)) req_logs = 1;
-            if (touch_tapped(&ts, 812, 404, 418, 48)) req_user = 1;
-            if (touch_tapped(&ts, 812, 460, 418, 48)) req_ram_next = 1;
-            if (touch_tapped(&ts, 812, 516, 418, 48)) req_res_next = 1;
-            if (touch_tapped(&ts, 1130, 583, 86, 26)) req_sens_next = 1;
-            else if (touch_tapped(&ts, 812, 572, 418, 48)) req_gyro_toggle = 1;
+            if (touch_tapped(&ts, 812, 396, 418, 44)) req_user = 1;
+            if (touch_tapped(&ts, 812, 446, 418, 44)) req_ram_next = 1;
+            if (touch_tapped(&ts, 812, 496, 418, 44)) req_res_next = 1;
+            if (touch_tapped(&ts, 812, 546, 418, 44)) req_gc_next = 1;
+            if (touch_tapped(&ts, 1130, 607, 86, 26)) req_sens_next = 1;
+            else if (touch_tapped(&ts, 812, 596, 418, 44)) req_gyro_toggle = 1;
         }
 
         if (down & HidNpadButton_B) req_logs = 1;
@@ -3827,6 +3851,13 @@ int lx_launcher_run(char **out_argv, int max_args) {
             cfg.video_mode = (cfg.video_mode + 1) % (int)(sizeof game_heights / sizeof game_heights[0]);
             apply_runtime_cfg();
             save_cfg();
+        }
+        if (req_gc_next) {
+            cfg.gc_mode = (cfg.gc_mode + 1) % 3;
+            apply_runtime_cfg();
+            save_cfg();
+            snprintf(status_msg, sizeof status_msg, "GC mode: %s",
+                     cfg.gc_mode == 0 ? "SerialGC" : cfg.gc_mode == 1 ? "ParallelGC" : "G1GC");
         }
         if (req_gyro_toggle) {
             cfg.gyro_enabled = !cfg.gyro_enabled;
@@ -3978,46 +4009,53 @@ int lx_launcher_run(char **out_argv, int max_args) {
         draw_btn(1027, 342, 203, 44, "Crash / Logs [B]", 0, touch_pressed(&ts, 1027, 342, 203, 44));
 
         // Quick tuning tiles (all tappable)
-        int t1p = touch_pressed(&ts, 812, 404, 418, 48);
-        draw_rrect(812, 404, 418, 48, 10, t1p ? 38 : 28, t1p ? 53 : 39, t1p ? 80 : 59, 255);
-        draw_rrect_outline(812, 404, 418, 48, 10, RGB_BORDER, 255);
-        draw_text(f_sm, "Player [X]", 826, 419, UI_MUTED);
-        draw_text_clipped(f_med, cfg.username, 958, 415, 258, UI_WHITE);
+        int t1p = touch_pressed(&ts, 812, 396, 418, 44);
+        draw_rrect(812, 396, 418, 44, 10, t1p ? 38 : 28, t1p ? 53 : 39, t1p ? 80 : 59, 255);
+        draw_rrect_outline(812, 396, 418, 44, 10, RGB_BORDER, 255);
+        draw_text(f_sm, "Player [X]", 826, 409, UI_MUTED);
+        draw_text_clipped(f_med, cfg.username, 958, 405, 258, UI_WHITE);
 
-        int t2p = touch_pressed(&ts, 812, 460, 418, 48);
-        draw_rrect(812, 460, 418, 48, 10, t2p ? 38 : 28, t2p ? 53 : 39, t2p ? 80 : 59, 255);
-        draw_rrect_outline(812, 460, 418, 48, 10, RGB_BORDER, 255);
-        draw_text(f_sm, "JVM RAM [<]", 826, 475, UI_MUTED);
+        int t2p = touch_pressed(&ts, 812, 446, 418, 44);
+        draw_rrect(812, 446, 418, 44, 10, t2p ? 38 : 28, t2p ? 53 : 39, t2p ? 80 : 59, 255);
+        draw_rrect_outline(812, 446, 418, 44, 10, RGB_BORDER, 255);
+        draw_text(f_sm, "JVM RAM [<]", 826, 459, UI_MUTED);
         {
             char ram[32];
             snprintf(ram, sizeof ram, "%d MiB", cfg.ram_mb);
-            draw_text_clipped(f_med, ram, 958, 471, 258, UI_WHITE);
+            draw_text_clipped(f_med, ram, 958, 455, 258, UI_WHITE);
         }
 
-        int t3p = touch_pressed(&ts, 812, 516, 418, 48);
-        draw_rrect(812, 516, 418, 48, 10, t3p ? 38 : 28, t3p ? 53 : 39, t3p ? 80 : 59, 255);
-        draw_rrect_outline(812, 516, 418, 48, 10, RGB_BORDER, 255);
-        draw_text(f_sm, "Resolution [L3]", 826, 531, UI_MUTED);
+        int t3p = touch_pressed(&ts, 812, 496, 418, 44);
+        draw_rrect(812, 496, 418, 44, 10, t3p ? 38 : 28, t3p ? 53 : 39, t3p ? 80 : 59, 255);
+        draw_rrect_outline(812, 496, 418, 44, 10, RGB_BORDER, 255);
+        draw_text(f_sm, "Resolution [L3]", 826, 509, UI_MUTED);
         {
             char res[32];
             if (game_heights[cfg.video_mode] == 0) snprintf(res, sizeof res, "Auto");
             else snprintf(res, sizeof res, "%dp", game_heights[cfg.video_mode]);
-            draw_text_clipped(f_med, res, 958, 527, 258, UI_WHITE);
+            draw_text_clipped(f_med, res, 958, 505, 258, UI_WHITE);
         }
 
-        int t4p = touch_pressed(&ts, 812, 572, 418, 48);
-        draw_rrect(812, 572, 418, 48, 10, t4p ? 38 : 28, t4p ? 53 : 39, t4p ? 80 : 59, 255);
-        draw_rrect_outline(812, 572, 418, 48, 10, RGB_BORDER, 255);
-        draw_text(f_sm, "Gyro Aim", 826, 587, UI_MUTED);
+        int t4p = touch_pressed(&ts, 812, 546, 418, 44);
+        draw_rrect(812, 546, 418, 44, 10, t4p ? 38 : 28, t4p ? 53 : 39, t4p ? 80 : 59, 255);
+        draw_rrect_outline(812, 546, 418, 44, 10, RGB_BORDER, 255);
+        draw_text(f_sm, "GC Mode", 826, 559, UI_MUTED);
+        draw_text_clipped(f_med, cfg.gc_mode == 1 ? "Parallel" : cfg.gc_mode == 2 ? "G1GC" : "Serial",
+                          958, 555, 258, UI_WHITE);
+
+        int t5p = touch_pressed(&ts, 812, 596, 418, 44);
+        draw_rrect(812, 596, 418, 44, 10, t5p ? 38 : 28, t5p ? 53 : 39, t5p ? 80 : 59, 255);
+        draw_rrect_outline(812, 596, 418, 44, 10, RGB_BORDER, 255);
+        draw_text(f_sm, "Gyro Aim", 826, 609, UI_MUTED);
         {
-            draw_text_clipped(f_med, cfg.gyro_enabled ? "ON" : "OFF", 952, 583, 170,
+            draw_text_clipped(f_med, cfg.gyro_enabled ? "ON" : "OFF", 952, 607, 170,
                               cfg.gyro_enabled ? UI_EMERALD : UI_AMBER);
-            int bp = touch_pressed(&ts, 1130, 583, 86, 26);
-            draw_rrect(1130, 583, 86, 26, 13, bp ? 7 : 12, bp ? 89 : 74, bp ? 133 : 110, 255);
-            draw_rrect_outline(1130, 583, 86, 26, 13, RGB_SKY_FG, 255);
+            int bp = touch_pressed(&ts, 1130, 607, 86, 26);
+            draw_rrect(1130, 607, 86, 26, 13, bp ? 7 : 12, bp ? 89 : 74, bp ? 133 : 110, 255);
+            draw_rrect_outline(1130, 607, 86, 26, 13, RGB_SKY_FG, 255);
             char sens[16];
             snprintf(sens, sizeof sens, "%.1fx", cfg.gyro_sens);
-            draw_text_centered(f_sm, sens, 1130, 583, 86, 26, UI_WHITE);
+            draw_text_centered(f_sm, sens, 1130, 607, 86, 26, UI_WHITE);
         }
 
         // Compact footer chrome

@@ -218,9 +218,10 @@ void lx_log_thread_cpu(u64 now) {
 // one entry per distinct (thread, call stack): pc plus up to PROF_DEPTH-1 return addresses from the frame chain
 #define PROF_DEPTH 8
 typedef struct { uint64_t a[PROF_DEPTH]; uint32_t tid, n; } ProfEnt;
-static ProfEnt prof_tab[PROF_SLOTS];
+static ProfEnt *prof_tab;
 static unsigned long prof_samples, prof_idle;
 static void prof_hit(const uint64_t *a, int tid) {
+    if (!prof_tab) return;
     uint64_t h = tid;
     for (int k = 0; k < PROF_DEPTH; k++) h = (h ^ a[k]) * 1099511628211ull;
     for (uint32_t i = h & (PROF_SLOTS - 1), probes = 0; probes < 64; i = (i + 1) & (PROF_SLOTS - 1), probes++) {
@@ -234,21 +235,25 @@ static void prof_hit(const uint64_t *a, int tid) {
 static int prof_cmp(const void *a, const void *b) { return (int)(*(ProfEnt *const *)b)->n - (int)(*(ProfEnt *const *)a)->n; }
 void lx_prof_start(void);
 static void prof_dump(void) {
-    static ProfEnt *top[PROF_SLOTS];
+    if (!prof_tab) return;
+    ProfEnt **top = malloc((size_t)PROF_SLOTS * sizeof *top);
+    if (!top) return;
     int n = 0;
     for (int i = 0; i < PROF_SLOTS; i++) if (prof_tab[i].n) top[n++] = &prof_tab[i];
     qsort(top, n, sizeof top[0], prof_cmp);
     FILE *f = fopen(LX_ROOT "/prof.txt", "w");
-    if (!f) return;
-    // the anchor gives the load address: base = anchor - (link address of lx_prof_start)
-    fprintf(f, "# %lu samples, %lu waiting in svc; anchor lx_prof_start=%p; count tid pc callers...\n",
-            prof_samples, prof_idle, (void *)lx_prof_start);
-    for (int i = 0; i < n && i < 600; i++) {
-        fprintf(f, "%u %u", top[i]->n, top[i]->tid);
-        for (int k = 0; k < PROF_DEPTH && top[i]->a[k]; k++) fprintf(f, " %lx", (unsigned long)top[i]->a[k]);
-        fputc('\n', f);
+    if (f) {
+        // the anchor gives the load address: base = anchor - (link address of lx_prof_start)
+        fprintf(f, "# %lu samples, %lu waiting in svc; anchor lx_prof_start=%p; count tid pc callers...\n",
+                prof_samples, prof_idle, (void *)lx_prof_start);
+        for (int i = 0; i < n && i < 600; i++) {
+            fprintf(f, "%u %u", top[i]->n, top[i]->tid);
+            for (int k = 0; k < PROF_DEPTH && top[i]->a[k]; k++) fprintf(f, " %lx", (unsigned long)top[i]->a[k]);
+            fputc('\n', f);
+        }
+        fclose(f);
     }
-    fclose(f);
+    free(top);
 }
 static int readable(uint64_t p) {   // a frame record the paused thread's fp points at: mapped, readable, 16 bytes
     if (p & 7 || p < 0x8000000 || p >= 0x8000000000ull) return 0;
@@ -298,6 +303,8 @@ void lx_prof_start(void) {
     FILE *f = fopen(LX_ROOT "/profile", "r");
     if (!f) return;
     fclose(f);
+    if (!prof_tab) prof_tab = calloc(PROF_SLOTS, sizeof *prof_tab);
+    if (!prof_tab) { lx_logf("profiler: out of memory\n"); return; }
     static Thread t;
     if (R_SUCCEEDED(threadCreate(&t, profiler, NULL, NULL, 0x8000, 0x2B, -2))) { threadStart(&t); lx_logf("profiler on\n"); }
 }

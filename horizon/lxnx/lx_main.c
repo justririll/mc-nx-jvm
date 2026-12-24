@@ -138,6 +138,7 @@ long __lx_syscall(long n, long a, long b, long c, long d, long e, long f) {
     // HotSpot and musl hit these frequently across threads. They do not use the FS or memory map.
     switch (n) {
     case LX_clock_gettime: case LX_clock_nanosleep: case LX_nanosleep:
+    case LX_gettimeofday: case LX_gettid:
     case LX_futex: case LX_sched_yield:
         return lx_sys_thread(n, a, b, c, d, e, f, &handled);
     }

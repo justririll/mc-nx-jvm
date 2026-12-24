@@ -52,7 +52,7 @@ INCLUDES	:=	include
 DEFINES	:=	-DLX_ROOT='"sdmc:/mc"'
 ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
-CFLAGS	:=	-g -Wall -O2 -Wno-unused-function -ffunction-sections \
+CFLAGS	:=	-g -Wall -O2 -Wno-unused-function -ffunction-sections -fdata-sections \
 			$(ARCH) $(DEFINES)
 
 CFLAGS	+=	$(INCLUDE) -D__SWITCH__

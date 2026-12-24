@@ -531,7 +531,7 @@ long lx_sys_mem(long n, long a, long b, long c, long d, long e, long f, int *han
     case LX_madvise:
         if (c == LX_MADV_DONTNEED) {
             Region *r = find(a, b);
-            if (r && r->lazy) lazy_zero(r, a, b);
+            if (r && r->lazy) { lazy_release(r, a, b); lazy_zero(r, a, b); }
             else if (r) { set_perm(r, a & ~(PG - 1), (b + PG - 1) & ~(PG - 1), 3); memset((void *)a, 0, b); }
         }
         break;

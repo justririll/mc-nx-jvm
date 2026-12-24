@@ -92,6 +92,13 @@ static uint64_t path_hash_fn(const char *lp) {
 
 // Linux path (relative to dirfd) -> normalized absolute Linux path in out
 static int resolve(long dirfd, const char *p, char *out, size_t cap) {
+    if (p[0] == '/' && strstr(p, "//") == NULL && strstr(p, "/.") == NULL) {
+        size_t len = strlen(p);
+        if (len >= cap) return -LX_ERANGE;
+        memcpy(out, p, len + 1);
+        if (len > 1 && out[len - 1] == '/') out[len - 1] = '\0';
+        return 0;
+    }
     char tmp[2048];
     if (p[0] == '/') snprintf(tmp, sizeof tmp, "%s", p);
     else {
@@ -166,6 +173,8 @@ static RCacheEntry rcache[RCACHE_SLOTS];
 static uint8_t *rcache_slab;
 static uint64_t rcache_clock;
 static Mutex rcache_lock;
+static uint8_t rcache_io_buf[RCACHE_BSIZE];
+static Mutex rcache_io_lock;
 
 static void rcache_invalidate_hash(uint64_t h) {
     mutexLock(&rcache_lock);
@@ -238,11 +247,8 @@ static long rcache_pread(Fd *f, void *buf, size_t n, int64_t off) {
         }
         mutexUnlock(&rcache_lock);
         if (!hit) {
-            uint8_t *tmp = malloc(RCACHE_BSIZE);
-            if (!tmp) {
-                long rest = fd_pread_direct(f, out + done, n - done, off + (int64_t)done);
-                return rest < 0 ? (done ? (long)done : rest) : (long)done + rest;
-            }
+            mutexLock(&rcache_io_lock);
+            uint8_t *tmp = rcache_io_buf;
             mutexLock(FDLOCK(f));
             off_t old = lseek(f->nfd, 0, SEEK_CUR);
             int io_err = 0;
@@ -261,12 +267,17 @@ static long rcache_pread(Fd *f, void *buf, size_t n, int64_t off) {
             if (old >= 0) lseek(f->nfd, old, SEEK_SET);
             mutexUnlock(FDLOCK(f));
             if (io_err) {
-                free(tmp);
+                mutexUnlock(&rcache_io_lock);
                 if (done) return (long)done;
                 errno = io_err;
                 return lx_err();
             }
             size_t copied = 0;
+            if (got > 0 && in_blk < got) {
+                copied = got - in_blk;
+                if (copied > want) copied = want;
+                memcpy(out + done, tmp + in_blk, copied);
+            }
             mutexLock(&rcache_lock);
             int victim = -1;
             uint64_t oldest = ~0ull;
@@ -281,14 +292,9 @@ static long rcache_pread(Fd *f, void *buf, size_t n, int64_t off) {
                 e->valid = got;
                 e->stamp = ++rcache_clock;
                 memcpy(e->data, tmp, got);
-                if (in_blk < got) {
-                    copied = got - in_blk;
-                    if (copied > want) copied = want;
-                    memcpy(out + done, e->data + in_blk, copied);
-                }
             }
             mutexUnlock(&rcache_lock);
-            free(tmp);
+            mutexUnlock(&rcache_io_lock);
             if (copied == 0) break;
             got = copied;
         } else if (got == 0) {
@@ -323,26 +329,42 @@ static size_t resolv_append(char *buf, size_t cap, size_t n, u32 dns) {
 
 static size_t build_resolv_conf(char *buf, size_t cap) {
     static Mutex resolv_lock;
+    static char cache[128];
+    static size_t cache_len;
+    static u64 cache_tick;
+    static int cache_valid;
+    mutexLock(&resolv_lock);
+    u64 now = armGetSystemTick();
+    if (cache_valid && armTicksToNs(now - cache_tick) < 30000000000ull) {
+        size_t l = cache_len < cap ? cache_len : cap;
+        memcpy(buf, cache, l);
+        mutexUnlock(&resolv_lock);
+        return l;
+    }
     u32 ip = 0, mask = 0, gw = 0, dns1 = 0, dns2 = 0;
     int ok = 0;
-    mutexLock(&resolv_lock);
     if (R_SUCCEEDED(nifmInitialize(NifmServiceType_User))) {
         if (R_SUCCEEDED(nifmGetCurrentIpConfigInfo(&ip, &mask, &gw, &dns1, &dns2))) ok = 1;
         nifmExit();
     }
-    mutexUnlock(&resolv_lock);
     // Horizon nifm returns IPv4 addresses as network-order bytes in a u32 (struct in_addr).
     size_t n = 0;
-    if (ok && dns1) n = resolv_append(buf, cap, n, dns1);
-    if (ok && dns2) n = resolv_append(buf, cap, n, dns2);
+    if (ok && dns1) n = resolv_append(cache, sizeof cache, n, dns1);
+    if (ok && dns2) n = resolv_append(cache, sizeof cache, n, dns2);
     if (!n) {
         static const char fallback[] = "nameserver 1.1.1.1\nnameserver 8.8.8.8\n";
         size_t l = sizeof fallback - 1;
-        if (l > cap) l = cap;
-        memcpy(buf, fallback, l);
+        if (l > sizeof cache) l = sizeof cache;
+        memcpy(cache, fallback, l);
         n = l;
     }
-    return n;
+    cache_len = n;
+    cache_tick = armGetSystemTick();
+    cache_valid = 1;
+    size_t outn = n < cap ? n : cap;
+    memcpy(buf, cache, outn);
+    mutexUnlock(&resolv_lock);
+    return outn;
 }
 
 static long do_open(long dirfd, const char *p, int flags, int mode) {
