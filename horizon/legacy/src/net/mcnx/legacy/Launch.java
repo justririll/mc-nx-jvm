@@ -561,12 +561,14 @@ public final class Launch {
         Class<?> subclass = loader.defineGenerated(generatedName, generated);
         Class<?>[] params = clientConstructor.getParameterTypes();
         Object[] arguments = new Object[params.length];
+        java.awt.Component headlessComponent = new HeadlessComponent(width, height);
         for (int i = 0; i < params.length; i++) {
             Class<?> parameter = params[i];
             if (parameter == int.class && i == params.length - 3) arguments[i] = width;
             else if (parameter == int.class && i == params.length - 2) arguments[i] = height;
             else if (parameter == int.class) arguments[i] = 0;
             else if (parameter == boolean.class) arguments[i] = Boolean.FALSE;
+            else if (parameter == java.awt.Component.class) arguments[i] = headlessComponent;
             else arguments[i] = null;
         }
         Object instance;
@@ -583,6 +585,34 @@ public final class Launch {
         if (!(instance instanceof Runnable runnable))
             throw new IllegalStateException("Legacy client layout mismatch: " + targetClass + " is not Runnable");
         runnable.run();
+    }
+
+    private static final class HeadlessComponent extends java.awt.Component {
+        private final int fallbackWidth;
+        private final int fallbackHeight;
+
+        HeadlessComponent(int fallbackWidth, int fallbackHeight) {
+            this.fallbackWidth = fallbackWidth;
+            this.fallbackHeight = fallbackHeight;
+        }
+
+        @Override
+        public int getWidth() {
+            int displayWidth = org.lwjgl.opengl.Display.getWidth();
+            return displayWidth > 0 ? displayWidth : fallbackWidth;
+        }
+
+        @Override
+        public int getHeight() {
+            int displayHeight = org.lwjgl.opengl.Display.getHeight();
+            return displayHeight > 0 ? displayHeight : fallbackHeight;
+        }
+
+        @Override
+        public boolean isDisplayable() { return true; }
+
+        @Override
+        public boolean isShowing() { return true; }
     }
 
     public static void main(String[] args) throws Exception {
