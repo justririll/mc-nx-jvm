@@ -44,7 +44,11 @@ BUILD		:=	build
 SOURCES		:=	../lxnx
 DATA		:=	data
 INCLUDES	:=	include
-#ROMFS	:=	romfs
+ROMFS		:=	build/romfs
+MODULES_FILE	?=	$(abspath $(TOPDIR)/../../modules)
+MODULES_SIZE	:=	140991672
+MODULES_SHA256	:=	3e995dd92e6269ee5c6880615eeaaf13a92eb448a53b773f0f3be8cad35db30b
+JRE_DIR		?=	$(abspath $(TOPDIR)/../../switch-release/mc/jre)
 
 #---------------------------------------------------------------------------------
 # options for code generation
@@ -55,7 +59,7 @@ ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS	:=	-g -Wall -O2 -Wno-unused-function -ffunction-sections -fdata-sections \
 			$(ARCH) $(DEFINES)
 
-CFLAGS	+=	$(INCLUDE) -D__SWITCH__
+CFLAGS	+=	$(INCLUDE) -D__SWITCH__ $(EXTRA_CFLAGS)
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions
 
@@ -160,12 +164,74 @@ ifneq ($(ROMFS),)
 	export NROFLAGS += --romfsdir=$(CURDIR)/$(ROMFS)
 endif
 
-.PHONY: $(BUILD) clean all
+.PHONY: $(BUILD) clean all modules-romfs jre-romfs deko3d-demo
 
 #---------------------------------------------------------------------------------
 all: $(BUILD)
 
-$(BUILD):
+deko3d-demo:
+	@$(MAKE) -C $(CURDIR)/../deko3d
+
+jre-romfs:
+	@if [ ! -d "$(JRE_DIR)" ] || [ ! -f "$(JRE_DIR)/conf/security/java.security" ] || [ ! -f "$(JRE_DIR)/lib/tzdb.dat" ] || [ ! -f "$(JRE_DIR)/lib/jvm.cfg" ]; then \
+		echo "ERROR: JRE support files not found under $(JRE_DIR)"; \
+		echo "Need conf/security/java.security, lib/tzdb.dat, and lib/jvm.cfg (set JRE_DIR=<path>)."; \
+		exit 1; \
+	fi
+	@set -e; \
+	dest="$(BUILD)/romfs/jre"; \
+	required="conf/security/java.security conf/logging.properties conf/net.properties conf/sound.properties conf/jaxp.properties conf/jaxp-strict.properties.template conf/management/management.properties conf/management/jmxremote.access conf/management/jmxremote.password.template conf/sdp/sdp.conf.template conf/security/policy/README.txt lib/tzdb.dat lib/jvm.cfg"; \
+	for rel in $$required; do \
+		if [ ! -f "$(JRE_DIR)/$$rel" ]; then \
+			echo "ERROR: missing JRE support file: $(JRE_DIR)/$$rel"; \
+			exit 1; \
+		fi; \
+		mkdir -p "$$dest/$$(dirname "$$rel")"; \
+		cp -L "$(JRE_DIR)/$$rel" "$$dest/$$rel"; \
+	done; \
+	cacerts=""; \
+	if [ -f "$(JRE_DIR)/lib/security/cacerts" ]; then cacerts="$(JRE_DIR)/lib/security/cacerts"; \
+	elif [ -e "/etc/ssl/certs/java/cacerts" ]; then cacerts="/etc/ssl/certs/java/cacerts"; fi; \
+	if [ -n "$$cacerts" ]; then \
+		mkdir -p "$$dest/lib/security"; \
+		cp -L "$$cacerts" "$$dest/lib/security/cacerts"; \
+	else \
+		echo "WARNING: no cacerts source found; skipping JRE cacerts"; \
+	fi; \
+	echo "Packaged JRE support files from $(JRE_DIR)"
+
+modules-romfs: jre-romfs
+	@if [ ! -f "$(MODULES_FILE)" ]; then \
+		echo "ERROR: JDK modules image not found: $(MODULES_FILE)"; \
+		echo "Place a matching OpenJDK 25 lib/modules image there or set MODULES_FILE=<path>."; \
+		echo "See README.md (Building / Offline NRO installation) for how to generate it."; \
+		exit 1; \
+	fi
+	@actual_size=$$(wc -c < "$(MODULES_FILE)" | tr -d ' '); \
+	actual_sha=$$(sha256sum "$(MODULES_FILE)" | awk '{print $$1}'); \
+	if [ "$$actual_size" != "$(MODULES_SIZE)" ] || [ "$$actual_sha" != "$(MODULES_SHA256)" ]; then \
+		echo "ERROR: JDK modules image does not match the known OpenJDK 25 image"; \
+		echo "  file: $(MODULES_FILE)"; \
+		echo "  size: $$actual_size (expected $(MODULES_SIZE))"; \
+		echo "  sha256: $$actual_sha (expected $(MODULES_SHA256))"; \
+		exit 1; \
+	fi
+	@stamp_file="$(BUILD)/.modules-stamp"; \
+	if [ -f "$$stamp_file" ] && [ -f "$(BUILD)/romfs/modules" ] && [ -f "$(BUILD)/modules_meta.h" ] && \
+	   [ "$$(cat "$$stamp_file")" = "$(MODULES_SHA256) $(MODULES_SIZE)" ]; then \
+		:; \
+	else \
+		mkdir -p "$(BUILD)/romfs"; \
+		cp "$(MODULES_FILE)" "$(BUILD)/romfs/modules.tmp"; \
+		cmp -s "$(MODULES_FILE)" "$(BUILD)/romfs/modules.tmp" || { echo "ERROR: copied modules payload differs from input"; rm -f "$(BUILD)/romfs/modules.tmp"; exit 1; }; \
+		mv -f "$(BUILD)/romfs/modules.tmp" "$(BUILD)/romfs/modules"; \
+		printf '#define LX_BUILTIN_MODULES_SIZE %sLL\n#define LX_BUILTIN_MODULES_SHA256 "%s"\n' "$(MODULES_SIZE)" "$(MODULES_SHA256)" > "$(BUILD)/modules_meta.h.tmp"; \
+		mv -f "$(BUILD)/modules_meta.h.tmp" "$(BUILD)/modules_meta.h"; \
+		printf '%s %s\n' "$(MODULES_SHA256)" "$(MODULES_SIZE)" > "$$stamp_file"; \
+		echo "Packaged verified JDK modules payload ($(MODULES_SIZE) bytes, $(MODULES_SHA256))"; \
+	fi
+
+$(BUILD): modules-romfs
 	@[ -d $@ ] || mkdir -p $@
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
@@ -211,6 +277,7 @@ endif
 $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
+lx_modules.o	: $(CURDIR)/modules_meta.h
 
 LEGACY_SRC := $(TOPDIR)/../legacy
 legacy152.bin: $(LEGACY_SRC)/build.sh $(shell find $(LEGACY_SRC)/src -name '*.java')

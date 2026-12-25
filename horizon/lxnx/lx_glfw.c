@@ -192,6 +192,8 @@ static Win *glfwCreateWindow(int w, int h, const char *title, void *monitor, voi
         win.ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, NULL);
     }
     if (!win.ctx) { lx_logf("glfw: eglCreateContext %#x\n", eglGetError()); return NULL; }
+    lx_logf("milestone: GL context created (%dx%d)\n", W, H);
+    lx_log_flush();
     win.should_close = 0;
     mouse_x = W / 2.0;
     mouse_y = H / 2.0;
@@ -342,6 +344,10 @@ static void glfwSwapBuffers(Win *w) {
     extern volatile u64 lx_last_swap; if (swaps > 30) lx_last_swap = start;   // armed once frames flow
     eglSwapBuffers(dpy, w->surf);
     lx_record_swap(start, armGetSystemTick());
+    if (swaps == 1) {
+        lx_logf("milestone: first frame presented (%dx%d, swap 1)\n", W, H);
+        lx_log_flush();
+    }
 }
 static void glfwSwapInterval(int i) {
     if (!dpy) return;

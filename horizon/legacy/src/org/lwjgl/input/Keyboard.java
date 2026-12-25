@@ -2,16 +2,24 @@ package org.lwjgl.input;
 
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import org.lwjgl.LWJGLException;
+import org.lwjgl.opengl.Display;
 
 import static org.lwjgl.glfw.GLFW.*;
 
 public final class Keyboard {
-    private record Event(int key, char character, boolean down) {}
+    public static final int EVENT_SIZE = 18;
+    public static final int CHAR_NONE = 0;
+    public static final int KEY_NONE = 0;
+
+    private record Event(int key, char character, boolean down, boolean repeat, long nanos) {}
     private static final ArrayDeque<Event> events = new ArrayDeque<>();
     private static final boolean[] pressed = new boolean[256];
     private static final int[] keys = new int[GLFW_KEY_LAST + 1];
     private static final String[] names = new String[256];
     private static Event current;
+    private static long attachedWindow;
+    private static boolean created;
     private static boolean repeatEvents;
 
     static {
@@ -61,31 +69,77 @@ public final class Keyboard {
     }
 
     public static void attach(long window) {
+        if (window == 0 || attachedWindow == window) return;
+        attachedWindow = window;
+        created = true;
         glfwSetKeyCallback(window, (handle, key, scancode, action, mods) -> {
             int legacy = key >= 0 && key < keys.length ? keys[key] : 0;
-            if (legacy == 0 || (action == GLFW_REPEAT && !repeatEvents)) return;
+            if (legacy == 0) return;
+            boolean repeat = action == GLFW_REPEAT;
+            if (repeat && !repeatEvents) return;
             boolean down = action != GLFW_RELEASE;
             pressed[legacy] = down;
-            events.add(new Event(legacy, '\0', down));
+            events.add(new Event(legacy, '\0', down, repeat, System.nanoTime()));
         });
         glfwSetCharCallback(window, (handle, codepoint) -> {
             if (codepoint > Character.MAX_VALUE) return;
             Event key = events.peekLast();
             if (key != null && key.down() && key.character() == '\0') {
                 events.removeLast();
-                events.add(new Event(key.key(), (char) codepoint, true));
+                events.add(new Event(key.key(), (char) codepoint, true, key.repeat(), key.nanos()));
             } else {
-                events.add(new Event(0, (char) codepoint, true));
+                events.add(new Event(0, (char) codepoint, true, false, System.nanoTime()));
             }
         });
     }
 
-    public static void destroy() { events.clear(); Arrays.fill(pressed, false); }
+    public static void create() throws LWJGLException {
+        if (created) return;
+        long window = Display.window();
+        if (window != 0) attach(window);
+        else created = true;
+    }
+
+    public static boolean isCreated() { return created; }
+
+    public static void destroy() {
+        created = false;
+        attachedWindow = 0;
+        events.clear();
+        current = null;
+        Arrays.fill(pressed, false);
+    }
+
+    public static void poll() {
+        if (Display.window() != 0) glfwPollEvents();
+    }
+
     public static void enableRepeatEvents(boolean enabled) { repeatEvents = enabled; }
-    public static boolean next() { return (current = events.poll()) != null; }
-    public static int getEventKey() { return current.key(); }
-    public static char getEventCharacter() { return current.character(); }
-    public static boolean getEventKeyState() { return current.down(); }
+    public static boolean areRepeatEventsEnabled() { return repeatEvents; }
+    public static int getNumKeyboardEvents() { return events.size(); }
+    public static int getKeyCount() { return 256; }
+
+    public static boolean next() {
+        current = events.poll();
+        return current != null;
+    }
+
+    public static int getEventKey() { return current == null ? 0 : current.key(); }
+    public static char getEventCharacter() { return current == null ? '\0' : current.character(); }
+    public static boolean getEventKeyState() { return current != null && current.down(); }
+    public static long getEventNanoseconds() { return current == null ? 0L : current.nanos(); }
+    public static boolean isRepeatEvent() { return current != null && current.repeat(); }
+
     public static boolean isKeyDown(int key) { return key > 0 && key < pressed.length && pressed[key]; }
-    public static String getKeyName(int key) { return key >= 0 && key < names.length && names[key] != null ? names[key] : "NONE"; }
+
+    public static String getKeyName(int key) {
+        return key >= 0 && key < names.length && names[key] != null ? names[key] : "NONE";
+    }
+
+    public static synchronized int getKeyIndex(String keyName) {
+        if (keyName != null) {
+            for (int i = 0; i < names.length; i++) if (keyName.equals(names[i])) return i;
+        }
+        return 0;
+    }
 }

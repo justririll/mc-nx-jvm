@@ -20,6 +20,9 @@
 #include "lx.h"
 #include "font_bin.h"
 #include "legacy152_bin.h"
+#include "lx_modules.h"
+#include "lx_resolve.h"
+#include "lx_sha1.h"
 
 extern int lx_padkbm_enabled;
 extern int lx_gyro_enabled;
@@ -38,6 +41,7 @@ extern int lx_audio_enabled;
 #define OPTIONS_BACKUP OPTIONS_PATH ".nx-profile.bak"
 #define LEGACY_DIRECTORY "/legacy/1.5.2"
 #define LEGACY_BRIDGE LEGACY_DIRECTORY "/mc-nx-152.jar"
+#define LEGACY_BRIDGE_GENERAL "/legacy/mc-nx-legacy.jar"
 #define LEGACY_UTIL "/libraries/org/lwjgl/lwjgl/lwjgl_util/2.9.0/lwjgl_util-2.9.0.jar"
 
 static const int game_heights[] = {0, 720, 540, 360};
@@ -50,6 +54,7 @@ typedef struct {
     char id[64];
     char type[24];
     char url[256];
+    char sha1[48];
     int installed;
 } McVer;
 
@@ -101,6 +106,18 @@ static int file_exists_nonempty(const char *path, long long expected_size) {
     if (stat(path, &st) != 0) return 0;
     if (expected_size > 0 && st.st_size != expected_size) return 0;
     return st.st_size > 0;
+}
+
+static int file_matches_sha1(const char *path, long long expected_size, const char *expected_sha1) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return 0;
+    if (expected_size > 0 && (long long)st.st_size != expected_size) return 0;
+    if (expected_sha1 && strlen(expected_sha1) == 40 && strspn(expected_sha1, "0123456789abcdefABCDEF") == 40) {
+        char got[41];
+        if (lx_sha1_file(path, expected_size > 0 ? expected_size : -1, got) != 0) return 0;
+        if (strcasecmp(got, expected_sha1) != 0) return 0;
+    }
+    return 1;
 }
 
 static void save_cfg(void) {
@@ -666,6 +683,31 @@ static void render_progress_screen(const char *title, const char *detail, int cu
     SDL_RenderPresent(sdl_ren);
 }
 
+typedef struct {
+    u64 last_draw;
+    int last_pct;
+} ModulesUiProgress;
+
+static void modules_ui_progress(void *user, long long done, long long total) {
+    ModulesUiProgress *mp = (ModulesUiProgress *)user;
+    if (!mp || total <= 0) return;
+    u64 now = armGetSystemTick();
+    int pct = (int)((done * 100) / total);
+    if (done != total && now - mp->last_draw < 80000000ull && pct == mp->last_pct) return;
+    mp->last_draw = now;
+    mp->last_pct = pct;
+    char detail[160];
+    snprintf(detail, sizeof detail, "Installing OpenJDK modules (%lld / %lld MiB)...",
+             done >> 20, total >> 20);
+    render_progress_screen("Preparing Java runtime", detail, 0, 0, (curl_off_t)done, (curl_off_t)total);
+}
+
+static int modules_ui_cancel(void *user) {
+    (void)user;
+    padUpdate(&pad);
+    return (padGetButtons(&pad) & HidNpadButton_B) || progress_cancel_touched();
+}
+
 // --- Curl download helpers ---
 typedef struct {
     char *data;
@@ -782,7 +824,12 @@ static int download_file(const char *url, const char *dst, const char *title, co
     return 0;
 }
 
-static int prepare_legacy_libs(char *classpath, size_t capacity) {
+static int is_lwjgl2_library(const LxResolvedLib *lib) {
+    return !strncmp(lib->name, "org.lwjgl.lwjgl:", sizeof("org.lwjgl.lwjgl:") - 1);
+}
+
+static int prepare_legacy_libs(char *classpath, size_t capacity, const char *bridge_rel,
+                               int need_util, const char *title) {
     static const char *const paths[] = {
         "/libraries/org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1.jar",
         "/libraries/org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar",
@@ -791,25 +838,27 @@ static int prepare_legacy_libs(char *classpath, size_t capacity) {
         LEGACY_UTIL,
     };
     static const long long sizes[] = {1157957, 151893, 937660, 153919, 173360};
-    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+    size_t count = need_util ? 5 : 4;
+    for (size_t i = 0; i < count; i++) {
         char path[512], url[512];
         snprintf(path, sizeof path, "%s%s", LX_ROOT, paths[i]);
         if (file_exists_nonempty(path, sizes[i])) continue;
         snprintf(url, sizeof url, "https://libraries.minecraft.net%s", paths[i] + strlen("/libraries"));
-        int rc = download_file(url, path, "Downloading Minecraft 1.5.2 libraries", paths[i], 0, 0);
+        int rc = download_file(url, path, title, paths[i], 0, 0);
         if (rc) return rc;
         if (!file_exists_nonempty(path, sizes[i])) return -1;
     }
 
-    const char *bridge = LX_ROOT LEGACY_BRIDGE;
+    char bridge[512];
+    snprintf(bridge, sizeof bridge, "%s%s", LX_ROOT, bridge_rel);
     mkdirs_parent(bridge);
     FILE *f = fopen(bridge, "wb");
     if (!f) return -1;
     int failed = fwrite(legacy152_bin, 1, legacy152_bin_size, f) != legacy152_bin_size;
     failed |= fclose(f) != 0;
     if (failed) return -1;
-    snprintf(classpath, capacity, "-Djava.class.path=" LEGACY_BRIDGE ":%s:%s:%s:%s",
-             paths[0], paths[1], paths[2], paths[3]);
+    snprintf(classpath, capacity, "-Djava.class.path=%s:%s:%s:%s:%s",
+             bridge_rel, paths[0], paths[1], paths[2], paths[3]);
     return 0;
 }
 
@@ -824,7 +873,7 @@ static int safe_resource_path(const char *path) {
     }
 }
 
-static int copy_legacy_assets(json_t *objects) {
+static int copy_indexed_assets(json_t *objects, const char *dest_base) {
     static char buffer[64 * 1024];
     const char *name;
     json_t *asset;
@@ -834,8 +883,8 @@ static int copy_legacy_assets(json_t *objects) {
         if (!hash || strlen(hash) != 40 || strspn(hash, "0123456789abcdef") != 40 ||
             !safe_resource_path(name) || size <= 0) continue;
 
-        char final[512], partial[520], object[512];
-        int len = snprintf(final, sizeof final, LX_ROOT LEGACY_DIRECTORY "/resources/%s", name);
+        char final[700], partial[720], object[512];
+        int len = snprintf(final, sizeof final, "%s/%s", dest_base, name);
         if (len < 0 || (size_t)len >= sizeof final) return -1;
         if (file_exists_nonempty(final, size)) continue;
         snprintf(object, sizeof object, LX_ROOT "/assets/objects/%.2s/%s", hash, hash);
@@ -864,11 +913,12 @@ static int copy_legacy_assets(json_t *objects) {
 }
 
 // --- Version catalog ---
-static void add_or_update_ver(const char *id, const char *type, const char *url, int installed) {
+static void add_or_update_ver(const char *id, const char *type, const char *url, const char *sha1, int installed) {
     for (int i = 0; i < n_all_vers; i++) {
         if (!strcmp(all_vers[i].id, id)) {
             if (installed) all_vers[i].installed = 1;
             if (url && *url && !all_vers[i].url[0]) snprintf(all_vers[i].url, sizeof all_vers[i].url, "%s", url);
+            if (sha1 && *sha1 && !all_vers[i].sha1[0]) snprintf(all_vers[i].sha1, sizeof all_vers[i].sha1, "%s", sha1);
             return;
         }
     }
@@ -881,6 +931,7 @@ static void add_or_update_ver(const char *id, const char *type, const char *url,
     snprintf(v->id, sizeof v->id, "%s", id);
     snprintf(v->type, sizeof v->type, "%s", type ? type : "custom");
     if (url) snprintf(v->url, sizeof v->url, "%s", url);
+    if (sha1) snprintf(v->sha1, sizeof v->sha1, "%s", sha1);
     v->installed = installed;
 }
 
@@ -908,7 +959,7 @@ static void scan_installed_versions(void) {
                     json_decref(j);
                 }
             }
-            add_or_update_ver(de->d_name, "local", NULL, has_jar ? 1 : 0);
+            add_or_update_ver(de->d_name, "local", NULL, NULL, has_jar ? 1 : 0);
         }
     }
     closedir(d);
@@ -934,10 +985,11 @@ static void load_manifest(int try_network) {
             const char *id = json_string_value(json_object_get(o, "id"));
             const char *tp = json_string_value(json_object_get(o, "type"));
             const char *ur = json_string_value(json_object_get(o, "url"));
+            const char *sha = json_string_value(json_object_get(o, "sha1"));
             if (!id || !*id) continue;
             char jarp[512];
             snprintf(jarp, sizeof jarp, LX_ROOT "/versions/%s/%s.jar", id, id);
-            add_or_update_ver(id, tp, ur, file_exists_nonempty(jarp, 0));
+            add_or_update_ver(id, tp, ur, sha, file_exists_nonempty(jarp, 0));
         }
         json_decref(root);
     }
@@ -1470,21 +1522,66 @@ static int query_max_lazy_hole_mb(void) {
     return (int)(best >> 20);
 }
 
-static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args, char *errbuf, size_t errcap) {
-    char vjson_path[512], vjar_path[512];
-    int legacy = !strcmp(v->id, "1.5.2");
-    snprintf(vjson_path, sizeof vjson_path, LX_ROOT "/versions/%s/%s.json", v->id, v->id);
+static const McVer *find_mc_ver(const char *id) {
+    for (int i = 0; i < n_all_vers; i++)
+        if (!strcmp(all_vers[i].id, id)) return &all_vers[i];
+    return NULL;
+}
 
-    if (!file_exists_nonempty(vjson_path, 0)) {
-        if (!v->url[0]) { snprintf(errbuf, errcap, "No download URL for %s", v->id); return -1; }
-        render_progress_screen("Downloading version metadata...", v->id, 0, 0, 0, 0);
-        MemBuf mb;
-        if (download_to_mem(v->url, &mb, vjson_path) != 0) {
-            snprintf(errbuf, errcap, "Failed to download %s.json", v->id);
+static int ensure_version_json(const char *id, const char *url, const char *sha1, const char *label,
+                               char *errbuf, size_t errcap) {
+    char path[512];
+    snprintf(path, sizeof path, LX_ROOT "/versions/%s/%s.json", id, id);
+    if (file_exists_nonempty(path, 0)) {
+        if (file_matches_sha1(path, -1, sha1)) return 0;
+        // Mojang occasionally mutates published metadata (for example an assetIndex URL for an
+        // already released version). Keep a valid installed local JSON usable offline, but log it.
+        json_error_t check_err;
+        json_t *old = json_load_file(path, 0, &check_err);
+        if (old && json_is_object(old)) {
+            json_decref(old);
+            lx_logf("launcher: local metadata %s.json digest differs from manifest; reusing valid local copy\n", id);
+            lx_log_flush();
+            return 0;
+        }
+        if (old) json_decref(old);
+        unlink(path);
+    }
+    if (!url || !*url) {
+        snprintf(errbuf, errcap, "Missing or corrupt metadata for %s (no download URL)", label);
+        return -1;
+    }
+    render_progress_screen("Downloading version metadata...", label, 0, 0, 0, 0);
+    MemBuf mb;
+    if (download_to_mem(url, &mb, path) != 0) {
+        snprintf(errbuf, errcap, "Failed to download %s.json", label);
+        return -1;
+    }
+    free(mb.data);
+    if (!file_matches_sha1(path, -1, sha1)) {
+        unlink(path);
+        snprintf(errbuf, errcap, "Downloaded %s.json failed size/SHA-1 verification", label);
+        return -1;
+    }
+    {
+        json_error_t check_err;
+        json_t *check = json_load_file(path, 0, &check_err);
+        int good = check && json_is_object(check);
+        if (check) json_decref(check);
+        if (!good) {
+            unlink(path);
+            snprintf(errbuf, errcap, "Downloaded %s.json is not valid JSON", label);
             return -1;
         }
-        free(mb.data);
     }
+    return 0;
+}
+
+static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args, char *errbuf, size_t errcap) {
+    char vjson_path[512];
+    int legacy = !strcmp(v->id, "1.5.2");
+    snprintf(vjson_path, sizeof vjson_path, LX_ROOT "/versions/%s/%s.json", v->id, v->id);
+    if (ensure_version_json(v->id, v->url, v->sha1, v->id, errbuf, errcap) != 0) return -1;
 
     json_error_t jerr;
     json_t *vj = json_load_file(vjson_path, 0, &jerr);
@@ -1492,7 +1589,6 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
 
     json_t *parent_vj = NULL;
     const char *parent_id = json_string_value(json_object_get(vj, "inheritsFrom"));
-    const char *jar_id = (parent_id && parent_id[0]) ? parent_id : v->id;
     int fabric_profile = parent_id && parent_id[0];
     char mods_host[600] = "", mods_linux[128] = "";
     lx_padkbm_enabled = 1;
@@ -1507,93 +1603,292 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         }
         char pjson_path[512];
         snprintf(pjson_path, sizeof pjson_path, LX_ROOT "/versions/%s/%s.json", parent_id, parent_id);
+        const McVer *pmeta = find_mc_ver(parent_id);
+        if (ensure_version_json(parent_id, pmeta ? pmeta->url : NULL, pmeta ? pmeta->sha1 : NULL,
+                                parent_id, errbuf, errcap) != 0) {
+            json_decref(vj);
+            return -1;
+        }
         parent_vj = json_load_file(pjson_path, 0, &jerr);
-        if (!parent_vj) { json_decref(vj); snprintf(errbuf, errcap, "Missing parent version %s.json", parent_id); return -1; }
+        if (!parent_vj) {
+            json_decref(vj);
+            snprintf(errbuf, errcap, "Missing or invalid parent version %s.json", parent_id);
+            return -1;
+        }
     }
     json_t *jar_vj = parent_vj ? parent_vj : vj;
-    snprintf(vjar_path, sizeof vjar_path, LX_ROOT "/versions/%s/%s.jar", jar_id, jar_id);
 
-    // 1. Client JAR
-    json_t *dl_client = json_object_get(json_object_get(jar_vj, "downloads"), "client");
-    long long client_sz = json_integer_value(json_object_get(dl_client, "size"));
-    const char *client_url = json_string_value(json_object_get(dl_client, "url"));
-    if (!file_exists_nonempty(vjar_path, client_sz)) {
-        if (!client_url) { if (parent_vj) json_decref(parent_vj); json_decref(vj); snprintf(errbuf, errcap, "Missing client URL"); return -1; }
-        int rc = download_file(client_url, vjar_path, "Downloading client JAR", jar_id, 0, 0);
-        if (rc != 0) { if (parent_vj) json_decref(parent_vj); json_decref(vj); snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Client JAR download failed"); return -1; }
-    }
-
-    // 2. Pure-Java libraries + build classpath (child overrides parent by group:artifact)
-    json_t *libs = json_object_get(vj, "libraries");
-    json_t *parent_libs = parent_vj ? json_object_get(parent_vj, "libraries") : NULL;
-    size_t cp_cap = 131072;
-    char *cp = malloc(cp_cap);
-    if (!cp) {
-        if (parent_vj) json_decref(parent_vj);
-        json_decref(vj);
-        snprintf(errbuf, errcap, "Out of memory preparing Java classpath");
-        return -1;
-    }
-    if (legacy) {
-        int rc = prepare_legacy_libs(cp, cp_cap);
-        if (rc) {
-            free(cp);
-            if (parent_vj) json_decref(parent_vj);
-            json_decref(vj);
-            snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Minecraft 1.5.2 compatibility libraries unavailable");
-            return -1;
-        }
-    } else {
-        size_t cp_len = (size_t)snprintf(cp, cp_cap, "-Djava.class.path=");
-
-        char (*seen_cnt)[128] = calloc(256, 128);
-        char (*seen_dl)[128] = calloc(256, 128);
-        int nseen_cnt = 0, nseen_dl = 0;
-        int dl_total = count_missing_libs(libs, seen_cnt, &nseen_cnt, 256);
-        if (parent_libs) dl_total += count_missing_libs(parent_libs, seen_cnt, &nseen_cnt, 256);
-        free(seen_cnt);
-
-        int dl_cur = 0;
-        int lrc = process_libs(libs, seen_dl, &nseen_dl, 256, &cp, &cp_len, &cp_cap, &dl_cur, dl_total);
-        if (lrc == 0 && parent_libs)
-            lrc = process_libs(parent_libs, seen_dl, &nseen_dl, 256, &cp, &cp_len, &cp_cap, &dl_cur, dl_total);
-        free(seen_dl);
-        if (lrc != 0) {
-            free(cp);
-            if (parent_vj) json_decref(parent_vj);
-            json_decref(vj);
-            snprintf(errbuf, errcap, lrc == -2 ? "Cancelled" : "Library download failed");
-            return -1;
-        }
-        size_t jneed = cp_len + strlen("/versions/") + 2 * strlen(jar_id) + 8;
-        if (jneed >= cp_cap) { cp_cap = jneed + 1024; cp = realloc(cp, cp_cap); }
-        snprintf(cp + cp_len, cp_cap - cp_len, "/versions/%s/%s.jar", jar_id, jar_id);
-    }
-
-    // 3. Assets index + asset objects
-    json_t *ai = json_object_get(vj, "assetIndex");
-    if (!ai && parent_vj) ai = json_object_get(parent_vj, "assetIndex");
-    const char *ai_id = json_string_value(json_object_get(ai, "id"));
-    const char *ai_url = json_string_value(json_object_get(ai, "url"));
-    long long ai_sz = json_integer_value(json_object_get(ai, "size"));
-    if (!ai_id) ai_id = "legacy";
+    // Load the asset index before resolving so virtual/map_to_resources layout and game directory are exact.
+    json_t *ai_meta = json_object_get(vj, "assetIndex");
+    if (!json_is_object(ai_meta)) ai_meta = json_object_get(jar_vj, "assetIndex");
+    const char *ai_id_pre = json_string_value(json_object_get(ai_meta, "id"));
+    const char *ai_url_pre = json_string_value(json_object_get(ai_meta, "url"));
+    const char *ai_sha_pre = json_string_value(json_object_get(ai_meta, "sha1"));
+    long long ai_sz_pre = json_integer_value(json_object_get(ai_meta, "size"));
+    if (!ai_id_pre) ai_id_pre = "legacy";
     char ai_path[512];
-    snprintf(ai_path, sizeof ai_path, LX_ROOT "/assets/indexes/%s.json", ai_id);
-    if (!file_exists_nonempty(ai_path, ai_sz) && ai_url) {
-        int rc = download_file(ai_url, ai_path, "Downloading asset index...", ai_id, 0, 0);
-        if (rc != 0) { free(cp); if (parent_vj) json_decref(parent_vj); json_decref(vj); snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Asset index download failed"); return -1; }
+    snprintf(ai_path, sizeof ai_path, LX_ROOT "/assets/indexes/%s.json", ai_id_pre);
+    if (!file_matches_sha1(ai_path, ai_sz_pre, ai_sha_pre) && ai_url_pre && *ai_url_pre) {
+        int rc = download_file(ai_url_pre, ai_path, "Downloading asset index...", ai_id_pre, 0, 0);
+        if (rc != 0) {
+            if (parent_vj) json_decref(parent_vj);
+            json_decref(vj);
+            snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Asset index download failed");
+            return -1;
+        }
+        if (!file_matches_sha1(ai_path, ai_sz_pre, ai_sha_pre)) {
+            unlink(ai_path);
+            if (parent_vj) json_decref(parent_vj);
+            json_decref(vj);
+            snprintf(errbuf, errcap, "Asset index %s failed size/SHA-1 verification", ai_id_pre);
+            return -1;
+        }
     }
     json_t *aij = json_load_file(ai_path, 0, &jerr);
-    if (legacy && !json_is_object(json_object_get(aij, "objects"))) {
-        free(cp);
+    if (!aij) {
+        if (parent_vj) json_decref(parent_vj);
+        json_decref(vj);
+        snprintf(errbuf, errcap, "Missing or invalid asset index %s.json", ai_id_pre);
+        return -1;
+    }
+
+    char uuid[40];
+    offline_uuid(uuid);
+    LxArgContext ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.username = cfg.username;
+    ctx.uuid = uuid;
+    ctx.access_token = "0";
+    ctx.user_type = "msa";
+    ctx.version_type = (v->type[0] && strcmp(v->type, "local") && strcmp(v->type, "custom")) ? v->type : "release";
+    LxPlan plan;
+    if (lx_resolve_version(vj, parent_vj, aij, &ctx, &plan) != 0) {
+        snprintf(errbuf, errcap, "Cannot launch %.63s: %.160s", v->id, plan.error[0] ? plan.error : "metadata resolution failed");
+        lx_logf("launcher: resolution failed version=%s: %s\n", v->id, plan.error);
+        lx_log_flush();
+        lx_plan_free(&plan);
         json_decref(aij);
         if (parent_vj) json_decref(parent_vj);
         json_decref(vj);
-        snprintf(errbuf, errcap, "Invalid Minecraft 1.5.2 resource index");
         return -1;
     }
-    if (aij) {
-        json_t *objs = json_object_get(aij, "objects");
+    lx_logf("launcher: resolved version=%s profile=%s mainClass=%s java_required=%d lwjgl=%d legacy_mode=%s assets=%s virtual=%d map_to_resources=%d game_dir=%s libs=%d\n",
+            plan.version_id, plan.profile_kind, plan.main_class, plan.java_required, plan.lwjgl_generation,
+            plan.legacy_bridge_mode, plan.assets_index_id, plan.asset_virtual, plan.asset_map_to_resources,
+            plan.game_dir, plan.nlibs);
+    lx_log_flush();
+
+    const char *legacy_mode = plan.legacy_bridge_supported ? plan.legacy_bridge_mode : "";
+    if (plan.legacy_requires_bridge && !plan.legacy_bridge_supported) {
+        snprintf(errbuf, errcap, "Version %.100s cannot use the legacy bridge: %.110s", plan.version_id,
+                 plan.legacy_blocker[0] ? plan.legacy_blocker : "no validated entry point for this legacy family");
+        lx_logf("launcher: unsupported legacy family version=%s mainClass=%s lwjgl=%d mode=%s blocker=%s\n",
+                plan.version_id, plan.main_class, plan.lwjgl_generation, plan.legacy_bridge_mode,
+                plan.legacy_blocker);
+        lx_log_flush();
+        lx_plan_free(&plan);
+        json_decref(aij);
+        if (parent_vj) json_decref(parent_vj);
+        json_decref(vj);
+        return -1;
+    }
+
+    // 1. Client JAR
+    char vjar_path[640];
+    snprintf(vjar_path, sizeof vjar_path, LX_ROOT "%s", plan.client_path);
+    if (!file_matches_sha1(vjar_path, plan.client_size, plan.client_sha1)) {
+        if (!plan.client_url[0]) {
+            snprintf(errbuf, errcap, "Missing or corrupt client JAR for %s and no download URL", plan.jar_id);
+            lx_plan_free(&plan);
+            json_decref(aij);
+            if (parent_vj) json_decref(parent_vj);
+            json_decref(vj);
+            return -1;
+        }
+        int rc = download_file(plan.client_url, vjar_path, "Downloading client JAR", plan.jar_id, 0, 0);
+        if (rc != 0 || !file_matches_sha1(vjar_path, plan.client_size, plan.client_sha1)) {
+            if (rc == 0) unlink(vjar_path);
+            snprintf(errbuf, errcap, rc == -2 ? "Cancelled" :
+                     rc == 0 ? "Client JAR failed size/SHA-1 verification" : "Client JAR download failed");
+            lx_plan_free(&plan);
+            json_decref(aij);
+            if (parent_vj) json_decref(parent_vj);
+            json_decref(vj);
+            return -1;
+        }
+    }
+
+    // 2. Java libraries + classpath (ordered as resolved, child overrides parent by group:artifact).
+    size_t cp_cap = 131072;
+    char *cp = malloc(cp_cap);
+    char *game_cp = NULL;
+    if (!cp) {
+        snprintf(errbuf, errcap, "Out of memory preparing Java classpath");
+        lx_plan_free(&plan);
+        json_decref(aij);
+        if (parent_vj) json_decref(parent_vj);
+        json_decref(vj);
+        return -1;
+    }
+    if (legacy) {
+        int rc = prepare_legacy_libs(cp, cp_cap, LEGACY_BRIDGE, 1, "Downloading Minecraft 1.5.2 libraries");
+        if (rc != 0) {
+            free(cp);
+            snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Minecraft 1.5.2 compatibility libraries unavailable");
+            lx_plan_free(&plan);
+            json_decref(aij);
+            if (parent_vj) json_decref(parent_vj);
+            json_decref(vj);
+            return -1;
+        }
+    } else {
+        int skip_lwjgl2 = legacy_mode[0] != 0;
+        if (skip_lwjgl2) {
+            int rc = prepare_legacy_libs(cp, cp_cap, LEGACY_BRIDGE_GENERAL, 0,
+                                         "Downloading legacy compatibility libraries");
+            if (rc != 0) {
+                free(cp);
+                snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Legacy compatibility libraries unavailable");
+                lx_plan_free(&plan);
+                json_decref(aij);
+                if (parent_vj) json_decref(parent_vj);
+                json_decref(vj);
+                return -1;
+            }
+        }
+        int dl_total = 0, dl_cur = 0;
+        for (int i = 0; i < plan.nlibs; i++) {
+            if (skip_lwjgl2 && is_lwjgl2_library(&plan.libs[i])) continue;
+            char full[1024];
+            snprintf(full, sizeof full, LX_ROOT "/libraries/%s", plan.libs[i].path);
+            if (!file_matches_sha1(full, plan.libs[i].size, plan.libs[i].sha1)) dl_total++;
+        }
+        for (int i = 0; i < plan.nlibs; i++) {
+            LxResolvedLib *lib = &plan.libs[i];
+            if (skip_lwjgl2 && is_lwjgl2_library(lib)) continue;
+            char full[1024];
+            snprintf(full, sizeof full, LX_ROOT "/libraries/%s", lib->path);
+            if (!file_matches_sha1(full, lib->size, lib->sha1)) {
+                if (!lib->url[0]) {
+                    free(cp);
+                    snprintf(errbuf, errcap, "Missing or corrupt library %.160s and no download URL", lib->name);
+                    lx_plan_free(&plan);
+                    json_decref(aij);
+                    if (parent_vj) json_decref(parent_vj);
+                    json_decref(vj);
+                    return -1;
+                }
+                dl_cur++;
+                int rc = download_file(lib->url, full, "Downloading Java libraries...", lib->path, dl_cur, dl_total);
+                if (rc != 0) {
+                    free(cp);
+                    snprintf(errbuf, errcap, rc == -2 ? "Cancelled" : "Library download failed");
+                    lx_plan_free(&plan);
+                    json_decref(aij);
+                    if (parent_vj) json_decref(parent_vj);
+                    json_decref(vj);
+                    return -1;
+                }
+                if (!file_matches_sha1(full, lib->size, lib->sha1)) {
+                    unlink(full);
+                    free(cp);
+                    snprintf(errbuf, errcap, "Library %.160s failed size/SHA-1 verification", lib->name);
+                    lx_plan_free(&plan);
+                    json_decref(aij);
+                    if (parent_vj) json_decref(parent_vj);
+                    json_decref(vj);
+                    return -1;
+                }
+            }
+        }
+        if (skip_lwjgl2) {
+            size_t gcap = 4096;
+            game_cp = malloc(gcap);
+            if (!game_cp) {
+                free(cp);
+                snprintf(errbuf, errcap, "Out of memory preparing legacy game classpath");
+                lx_plan_free(&plan);
+                json_decref(aij);
+                if (parent_vj) json_decref(parent_vj);
+                json_decref(vj);
+                return -1;
+            }
+            size_t glen = (size_t)snprintf(game_cp, gcap, "-Dmcnx.legacy.gameClasspath=");
+            int first = 1;
+            for (int i = 0; i < plan.nlibs; i++) {
+                if (is_lwjgl2_library(&plan.libs[i])) continue;
+                size_t need = glen + strlen("/libraries/") + strlen(plan.libs[i].path) + 3;
+                if (need >= gcap) {
+                    gcap = need + 16384;
+                    char *np = realloc(game_cp, gcap);
+                    if (!np) {
+                        free(game_cp);
+                        free(cp);
+                        snprintf(errbuf, errcap, "Out of memory preparing legacy game classpath");
+                        lx_plan_free(&plan);
+                        json_decref(aij);
+                        if (parent_vj) json_decref(parent_vj);
+                        json_decref(vj);
+                        return -1;
+                    }
+                    game_cp = np;
+                }
+                if (!first) game_cp[glen++] = ':';
+                glen += (size_t)snprintf(game_cp + glen, gcap - glen, "/libraries/%s", plan.libs[i].path);
+                first = 0;
+            }
+        } else {
+            size_t cp_len = (size_t)snprintf(cp, cp_cap, "-Djava.class.path=");
+            for (int i = 0; i < plan.nlibs; i++) {
+                size_t need = cp_len + strlen("/libraries/") + strlen(plan.libs[i].path) + 2;
+                if (need >= cp_cap) {
+                    cp_cap = need + 32768;
+                    char *np = realloc(cp, cp_cap);
+                    if (!np) {
+                        free(cp);
+                        snprintf(errbuf, errcap, "Out of memory preparing Java classpath");
+                        lx_plan_free(&plan);
+                        json_decref(aij);
+                        if (parent_vj) json_decref(parent_vj);
+                        json_decref(vj);
+                        return -1;
+                    }
+                    cp = np;
+                }
+                cp_len += (size_t)snprintf(cp + cp_len, cp_cap - cp_len, "/libraries/%s:", plan.libs[i].path);
+            }
+            size_t jneed = cp_len + strlen("/versions/") + 2 * strlen(plan.jar_id) + 8;
+            if (jneed >= cp_cap) {
+                cp_cap = jneed + 1024;
+                char *np = realloc(cp, cp_cap);
+                if (!np) {
+                    free(cp);
+                    snprintf(errbuf, errcap, "Out of memory preparing Java classpath");
+                    lx_plan_free(&plan);
+                    json_decref(aij);
+                    if (parent_vj) json_decref(parent_vj);
+                    json_decref(vj);
+                    return -1;
+                }
+                cp = np;
+            }
+            snprintf(cp + cp_len, cp_cap - cp_len, "/versions/%s/%s.jar", plan.jar_id, plan.jar_id);
+        }
+    }
+
+    // 3. Assets: download objects, then materialize virtual / map_to_resources layouts.
+    json_t *objs = json_object_get(aij, "objects");
+    if (!json_is_object(objs) && (legacy || legacy_mode[0] || plan.asset_virtual || plan.asset_map_to_resources)) {
+        free(game_cp);
+        free(cp);
+        snprintf(errbuf, errcap, "Invalid asset index for %s", plan.version_id);
+        lx_plan_free(&plan);
+        json_decref(aij);
+        if (parent_vj) json_decref(parent_vj);
+        json_decref(vj);
+        return -1;
+    }
+    if (json_is_object(objs)) {
         int total_objs = 0;
         long long total_bytes = 0;
         const char *k; json_t *val;
@@ -1605,7 +1900,7 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
             total_bytes += sz;
         }
         char stamp_path[600];
-        snprintf(stamp_path, sizeof stamp_path, LX_ROOT "/assets/indexes/%s.verified", ai_id);
+        snprintf(stamp_path, sizeof stamp_path, LX_ROOT "/assets/indexes/%s.verified", plan.assets_index_id);
         int stamp_ok = 0;
         {
             FILE *sf = fopen(stamp_path, "r");
@@ -1626,10 +1921,13 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         if (miss > 0) {
             AssetMiss *missing = calloc((size_t)miss, sizeof *missing);
             if (!missing) {
-                free(cp); json_decref(aij);
+                free(game_cp);
+                free(cp);
+                snprintf(errbuf, errcap, "Out of memory preparing asset downloads");
+                lx_plan_free(&plan);
+                json_decref(aij);
                 if (parent_vj) json_decref(parent_vj);
                 json_decref(vj);
-                snprintf(errbuf, errcap, "Out of memory preparing asset downloads");
                 return -1;
             }
             int mi = 0;
@@ -1643,45 +1941,70 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
                 for (int j = 0; j < mi; j++)
                     if (!strcmp(missing[j].hash, h)) { dup = 1; break; }
                 if (dup) continue;
-                if (mi < miss) {
-                    snprintf(missing[mi].hash, sizeof missing[mi].hash, "%s", h);
-                    mi++;
-                }
+                if (mi < miss) { snprintf(missing[mi].hash, sizeof missing[mi].hash, "%s", h); mi++; }
             }
             int arc = download_assets_parallel(missing, mi);
             free(missing);
             if (arc != 0) {
-                free(cp); json_decref(aij);
+                free(game_cp);
+                free(cp);
+                snprintf(errbuf, errcap, arc == -2 ? "Cancelled" : "Asset download failed");
+                lx_plan_free(&plan);
+                json_decref(aij);
                 if (parent_vj) json_decref(parent_vj);
                 json_decref(vj);
-                snprintf(errbuf, errcap, arc == -2 ? "Cancelled" : "Asset download failed");
                 return -1;
             }
         }
-        if (legacy && copy_legacy_assets(objs) != 0) {
+        char asset_dest[700];
+        int need_copy = 0;
+        asset_dest[0] = 0;
+        if (plan.asset_virtual) {
+            snprintf(asset_dest, sizeof asset_dest, LX_ROOT "/assets/virtual/%s", plan.assets_index_id);
+            need_copy = 1;
+        } else if (plan.asset_map_to_resources) {
+            if (!plan.legacy_dir[0]) {
+                free(game_cp);
+                free(cp);
+                snprintf(errbuf, errcap, "Asset index %s needs map_to_resources but no isolated legacy directory", plan.assets_index_id);
+                lx_plan_free(&plan);
+                json_decref(aij);
+                if (parent_vj) json_decref(parent_vj);
+                json_decref(vj);
+                return -1;
+            }
+            snprintf(asset_dest, sizeof asset_dest, LX_ROOT "%s/resources", plan.legacy_dir);
+            need_copy = 1;
+        }
+        if (need_copy && copy_indexed_assets(objs, asset_dest) != 0) {
+            free(game_cp);
             free(cp);
+            snprintf(errbuf, errcap, "Could not materialize %s assets for %s",
+                     plan.asset_virtual ? "virtual" : "map_to_resources", plan.version_id);
+            lx_plan_free(&plan);
             json_decref(aij);
             if (parent_vj) json_decref(parent_vj);
             json_decref(vj);
-            snprintf(errbuf, errcap, "Could not install Minecraft 1.5.2 resources");
             return -1;
         }
-        if (!stamp_ok) write_asset_stamp(ai_id, total_objs, total_bytes);
-        json_decref(aij);
+        if (!stamp_ok) write_asset_stamp(plan.assets_index_id, total_objs, total_bytes);
     }
 
     // 4. Construct JVM + Minecraft argv
     int n = 0;
     int eff_ram_mb = cfg.ram_mb;
     int hole_mb = query_max_lazy_hole_mb();
-    if (hole_mb >= 544 && eff_ram_mb + 16 > hole_mb) {
-        eff_ram_mb = (hole_mb - 16) & ~15;
+    if (hole_mb >= 672 && eff_ram_mb + 160 > hole_mb) {
+        eff_ram_mb = (hole_mb - 160) & ~15;
         if (eff_ram_mb < 512) eff_ram_mb = 512;
-        lx_logf("launcher: capped -Xmx %dm -> %dm to fit %d MiB lazy stack hole\n",
+        lx_logf("launcher: capped -Xmx %dm -> %dm to fit %d MiB lazy stack hole (160 MiB JIT/startup reserve)\n",
                 cfg.ram_mb, eff_ram_mb, hole_mb);
     }
     char xmx[32]; snprintf(xmx, sizeof xmx, "-Xmx%dm", eff_ram_mb);
     char xms[32]; snprintf(xms, sizeof xms, "-Xms%dm", eff_ram_mb >= 640 ? 192 : 128);
+    lx_logf("launcher: version=%s effective_heap=%d MiB (configured %d MiB, stack_hole %d MiB) xms=%s xmx=%s\n",
+            v->id, eff_ram_mb, cfg.ram_mb, hole_mb, xms, xmx);
+    lx_log_flush();
     push_arg(out_argv, &n, max_args, strdup("/jre/bin/java"));
     push_arg(out_argv, &n, max_args, strdup("-Djava.home=/jre"));
     push_arg(out_argv, &n, max_args, strdup("-Djava.io.tmpdir=/tmp"));
@@ -1741,17 +2064,14 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
     if (lx_perf_enabled)
         push_arg(out_argv, &n, max_args, strdup("-Xlog:gc,safepoint=info:stdout:uptimemillis,tags"));
 
-    json_t *args_obj = json_object_get(vj, "arguments");
-    json_t *child_jvm = json_object_get(args_obj, "jvm");
-    if (json_is_array(child_jvm)) {
-        size_t nj = json_array_size(child_jvm);
-        for (size_t i = 0; i < nj && n < max_args - 4; i++) {
-            const char *js = json_string_value(json_array_get(child_jvm, i));
-            if (js && (!strncmp(js, "-D", 2) || !strncmp(js, "-XX:", 4)))
-                push_arg(out_argv, &n, max_args, strdup(js));
-        }
+    for (int i = 0; i < plan.njvm_args && n < max_args - 4; i++)
+        push_arg(out_argv, &n, max_args, strdup(plan.jvm_args[i]));
+    if (game_cp) {
+        push_arg(out_argv, &n, max_args, game_cp);
+        game_cp = NULL;
     }
     push_arg(out_argv, &n, max_args, cp);
+    cp = NULL;
 
     if (legacy) {
         char height[16];
@@ -1766,49 +2086,71 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         push_arg(out_argv, &n, max_args, strdup(cfg.username));
         push_arg(out_argv, &n, max_args, strdup(height));
         if (n < max_args) out_argv[n] = NULL;
+        lx_logf("launcher: launch prepared version=%s profile=legacy-1.5.2; transition to JVM initialization\n", v->id);
+        lx_log_flush();
+        free(game_cp);
+        lx_plan_free(&plan);
+        json_decref(aij);
         if (parent_vj) json_decref(parent_vj);
         json_decref(vj);
         return n;
     }
 
-    const char *mc = json_string_value(json_object_get(vj, "mainClass"));
-    if (!mc && parent_vj) mc = json_string_value(json_object_get(parent_vj, "mainClass"));
-    push_arg(out_argv, &n, max_args, strdup(mc ? mc : "net.minecraft.client.main.Main"));
-
-    json_t *game_args = json_object_get(args_obj, "game");
-    if ((!json_is_array(game_args) || json_array_size(game_args) == 0) && parent_vj)
-        game_args = json_object_get(json_object_get(parent_vj, "arguments"), "game");
-    if (json_is_array(game_args)) {
-        size_t ng = json_array_size(game_args);
-        for (size_t i = 0; i < ng && n < max_args - 1; i++) {
-            json_t *it = json_array_get(game_args, i);
-            if (json_is_string(it)) {
-                push_arg(out_argv, &n, max_args, subst_vars(json_string_value(it), v->id, ai_id));
-            } else if (json_is_object(it) && rules_allow_linux(json_object_get(it, "rules"))) {
-                json_t *val = json_object_get(it, "value");
-                if (json_is_string(val)) push_arg(out_argv, &n, max_args, subst_vars(json_string_value(val), v->id, ai_id));
-                else if (json_is_array(val)) {
-                    size_t nv = json_array_size(val);
-                    for (size_t k = 0; k < nv && n < max_args - 1; k++) {
-                        const char *sv = json_string_value(json_array_get(val, k));
-                        if (sv) push_arg(out_argv, &n, max_args, subst_vars(sv, v->id, ai_id));
-                    }
-                }
-            }
+    if (legacy_mode[0]) {
+        char width_s[16], height_s[16];
+        int requested = game_heights[cfg.video_mode];
+        if (requested == 0)
+            requested = appletGetOperationMode() == AppletOperationMode_Console ? 720 : 540;
+        int height = requested;
+        int width = height * 16 / 9;
+        snprintf(width_s, sizeof width_s, "%d", width);
+        snprintf(height_s, sizeof height_s, "%d", height);
+        if (!strcmp(legacy_mode, "main")) {
+            push_arg(out_argv, &n, max_args, strdup("net.mcnx.legacy.Launch"));
+            push_arg(out_argv, &n, max_args, strdup("main"));
+            push_arg(out_argv, &n, max_args, strdup(plan.main_class));
+            push_arg(out_argv, &n, max_args, strdup(plan.client_path));
+            push_arg(out_argv, &n, max_args, strdup(plan.game_dir));
+            push_arg(out_argv, &n, max_args, strdup(width_s));
+            push_arg(out_argv, &n, max_args, strdup(height_s));
+            for (int i = 0; i < plan.ngame_args && n < max_args - 1; i++)
+                push_arg(out_argv, &n, max_args, strdup(plan.game_args[i]));
+        } else if (!strcmp(legacy_mode, "rubydung")) {
+            push_arg(out_argv, &n, max_args, strdup("net.mcnx.legacy.Launch"));
+            push_arg(out_argv, &n, max_args, strdup("rubydung"));
+            push_arg(out_argv, &n, max_args, strdup(plan.main_class));
+            push_arg(out_argv, &n, max_args, strdup(plan.client_path));
+            push_arg(out_argv, &n, max_args, strdup(plan.game_dir));
+        } else if (!strcmp(legacy_mode, "headless")) {
+            push_arg(out_argv, &n, max_args, strdup("net.mcnx.legacy.Launch"));
+            push_arg(out_argv, &n, max_args, strdup("headless"));
+            push_arg(out_argv, &n, max_args, strdup("net.minecraft.client.Minecraft"));
+            push_arg(out_argv, &n, max_args, strdup(plan.client_path));
+            push_arg(out_argv, &n, max_args, strdup(plan.game_dir));
+            push_arg(out_argv, &n, max_args, strdup(width_s));
+            push_arg(out_argv, &n, max_args, strdup(height_s));
+            push_arg(out_argv, &n, max_args, strdup(cfg.username));
         }
-    } else {
-        const char *ma = json_string_value(json_object_get(vj, "minecraftArguments"));
-        if (!ma && parent_vj) ma = json_string_value(json_object_get(parent_vj, "minecraftArguments"));
-        if (ma) {
-            char *dup = strdup(ma), *tok = strtok(dup, " ");
-            while (tok && n < max_args - 1) {
-                push_arg(out_argv, &n, max_args, subst_vars(tok, v->id, ai_id));
-                tok = strtok(NULL, " ");
-            }
-            free(dup);
-        }
+        if (n < max_args) out_argv[n] = NULL;
+        lx_logf("launcher: launch prepared version=%s profile=legacy-%s; transition to JVM initialization\n",
+                v->id, legacy_mode);
+        lx_log_flush();
+        lx_plan_free(&plan);
+        json_decref(aij);
+        if (parent_vj) json_decref(parent_vj);
+        json_decref(vj);
+        return n;
     }
+
+    push_arg(out_argv, &n, max_args, strdup(plan.main_class));
+    for (int i = 0; i < plan.ngame_args && n < max_args - 1; i++)
+        push_arg(out_argv, &n, max_args, strdup(plan.game_args[i]));
     if (n < max_args) out_argv[n] = NULL;
+    lx_logf("launcher: launch prepared version=%s profile=%s mainClass=%s argc=%d; transition to JVM initialization\n",
+            v->id, fabric_profile ? "fabric" : "vanilla", plan.main_class, n);
+    lx_log_flush();
+    lx_plan_free(&plan);
+    json_decref(aij);
     if (parent_vj) json_decref(parent_vj);
     json_decref(vj);
     return n;
@@ -3655,6 +3997,20 @@ int lx_launcher_run(char **out_argv, int max_args) {
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
+    int modules_ready = 0;
+    char modules_error[256] = "";
+    {
+        ModulesUiProgress mp = { 0, -1 };
+        int mrc = lx_jre_modules_ensure_interactive(modules_ui_progress, &mp, modules_ui_cancel, NULL,
+                                                    modules_error, sizeof modules_error);
+        if (mrc == LX_MODULES_OK) {
+            modules_ready = 1;
+            lx_logf("launcher: Java runtime modules ready before downloads\n");
+        } else {
+            lx_logf("launcher: Java runtime modules unavailable (%d): %s\n", mrc, modules_error);
+        }
+        lx_log_flush();
+    }
     int online = is_online(nifm_ok);
     render_progress_screen("Minecraft Switch Launcher",
                            online ? "Fetching Mojang version manifest..." : "Offline: loading cached manifest...",
@@ -3665,6 +4021,12 @@ int lx_launcher_run(char **out_argv, int max_args) {
 
     int sel = 0, scroll = 0, launched_n = -1;
     char status_msg[256] = "Ready. Pick any version and press [A] or tap PLAY.";
+    if (!modules_ready) {
+        if (!strcmp(modules_error, "JDK modules installation cancelled"))
+            snprintf(status_msg, sizeof status_msg, "Java runtime installation cancelled.");
+        else
+            snprintf(status_msg, sizeof status_msg, "Java runtime error: %.210s", modules_error);
+    }
     rebuild_filter(&sel);
 
     FILE *lef = fopen(LX_ROOT "/last_exit", "r");
@@ -3673,6 +4035,8 @@ int lx_launcher_run(char **out_argv, int max_args) {
         if (fscanf(lef, "%d", &last_code) != 1) last_code = 1;
         fclose(lef);
         remove(LX_ROOT "/last_exit");
+        lx_logf("launcher: previous launch returned exit code %d (see lx.log/lx.prev.log; native crash reports have no exit line)\n", last_code);
+        lx_log_flush();
         if (last_code != 0) {
             snprintf(status_msg, sizeof status_msg, "Previous launch exited with code %d. Tap Logs or press [B] anytime.", last_code);
             open_log_viewer(last_code);
@@ -3882,6 +4246,31 @@ int lx_launcher_run(char **out_argv, int max_args) {
             snprintf(cfg.selected_ver, sizeof cfg.selected_ver, "%s", v->id);
             save_cfg();
             lx_gl_driver = cfg.gl_driver;
+            if (!modules_ready) {
+                ModulesUiProgress mp = { 0, -1 };
+                char merr[256] = "";
+                int mrc = lx_jre_modules_ensure_interactive(modules_ui_progress, &mp, modules_ui_cancel, NULL,
+                                                            merr, sizeof merr);
+                if (mrc != LX_MODULES_OK) {
+                    snprintf(status_msg, sizeof status_msg, "Java runtime error: %.210s", merr);
+                    lx_logf("launcher: launch blocked before downloads/JVM: modules failure (%d): %s\n", mrc, merr);
+                    lx_log_flush();
+                    SDL_SetRenderDrawColor(sdl_ren, RGB_BG, 255);
+                    SDL_RenderClear(sdl_ren);
+                    draw_rrect(140, 200, 1000, 300, 18, RGB_CARD, 255);
+                    draw_rrect_outline(140, 200, 1000, 300, 18, RGB_BORDER, 255);
+                    draw_text_clipped(f_big, "Java runtime error", 180, 228, 920, UI_AMBER);
+                    draw_text_clipped(f_med, merr, 180, 286, 920, UI_WHITE);
+                    draw_text_clipped(f_sm, "Press [A] to return. See sdmc:/mc/lx.log for details.", 180, 342, 920, UI_MUTED);
+                    SDL_RenderPresent(sdl_ren);
+                    svcSleepThread(1500000000ll);
+                    dirty = 1;
+                    continue;
+                }
+                modules_ready = 1;
+                lx_logf("launcher: Java runtime modules ready before game downloads\n");
+                lx_log_flush();
+            }
             char err[256] = "";
             int n = prepare_and_build_args(v, out_argv, max_args, err, sizeof err);
             if (n > 0) {

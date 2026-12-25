@@ -37,9 +37,9 @@ Minecraft: Java Edition on **Nintendo Switch** (Horizon OS / Atmosphère) runnin
 
 ## Quick Install (Nintendo Switch)
 
-1. Download `mc-nx-jvm.nro` from Releases and copy it to `sdmc:/switch/mc-nx-jvm.nro`.
+1. Download `mc-nx-jvm.nro` from Releases and copy it to `sdmc:/switch/mc-nx-jvm.nro` (the NRO embeds the matching OpenJDK 25 `lib/modules` image, so no separate JVM payload download is needed).
 2. *(Optional for Sodium)* Copy `sodium-options.json` to `sdmc:/mc/config/sodium-options.json`.
-3. Launch via **Atmosphère Title Override** (hold `R` while opening any game — do **not** run in applet mode due to memory limits).
+3. Launch via **Atmosphère Title Override** (hold `R` while opening any game). Starting from the Album applet shows only **Minecraft cannot run in Applet Mode.** and exits cleanly on a fresh `+` press; no files are modified in Album mode.
 4. In the launcher:
    - `[D-Pad Up/Down]` — select Minecraft version (`StickR Up/Down` page jump, `[L/R]` filter tabs, touchscreen tap to select/launch, drag list to scroll)
    - `[ZR]` — install Fabric Loader profile for selected version
@@ -50,17 +50,75 @@ Minecraft: Java Edition on **Nintendo Switch** (Horizon OS / Atmosphère) runnin
    - Click the **left stick** to cycle the framebuffer between Auto (720p docked / 540p handheld), 720p, 540p, and 360p. The launcher saves the selection and uses it on the next launch.
    - Click the **right stick** to apply the CPU preset. It caps render distance at 8 chunks and simulation distance at 5 in `sdmc:/mc/options.txt`. You can still change both in Minecraft.
 
-For vanilla **Minecraft 1.5.2**, select the **Classic 1.5.2** tab with `[L/R]` and press `[A]`. The launcher downloads Mojang's client and resources and starts it through the included LWJGL compatibility layer. Its worlds, texture packs, and options live under `sdmc:/mc/legacy/1.5.2/`.
+For vanilla **Minecraft 1.5.2**, select the **Classic 1.5.2** tab with `[L/R]` and press `[A]`. The launcher downloads Mojang's client and resources and starts it through the included LWJGL compatibility layer (validated against the official 1.5.2 client jar SHA-1). Its worlds, texture packs, and options live under `sdmc:/mc/legacy/1.5.2/`.
+
+The same bridge also has explicit generalized legacy launch modes for other old clients: LWJGL 2 `net.minecraft.client.main.Main` clients (1.6–1.12.2), default pre-1.6 LaunchWrapper clients without a `--tweakClass` (headless `net.minecraft.client.Minecraft` entry), and RubyDung clients. The bridge jar and LWJGL 3 jars stay on the system classpath; the client and non-LWJGL-2 game libraries are loaded by `GameLoader` via `-Dmcnx.legacy.gameClasspath`, with LWJGL 2 artifacts skipped. Pre-1.6 worlds/options are isolated under `sdmc:/mc/legacy/<version>/`, 1.6.4 virtual assets are read from `/assets/virtual/legacy`, and 1.5.2-specific class rewrites remain gated by the official 1.5.2 client SHA-1. Alpha/Indev versions whose metadata requests `net.minecraft.launchwrapper.AlphaVanillaTweaker` are rejected with a concrete blocker instead of starting an invalid headless entry.
+
+### Automatic OpenJDK modules installation
+
+On startup the launcher (before game downloads) or autolaunch (before JVM initialization) checks `sdmc:/mc/jre/lib/modules` against the size and SHA-256 of the payload embedded in the NRO:
+
+- `140991672` bytes, SHA-256 `3e995dd92e6269ee5c6880615eeaaf13a92eb448a53b773f0f3be8cad35db30b`.
+- A valid existing file is reused without rewriting. Missing, truncated or same-size corrupted files are streamed to `modules.part` in 64 KiB chunks with visible/manual progress and free-space checks, hash-verified, then atomically promoted; interrupted copies and backups are recovered on the next start. A failed/cancelled install stops before JVM startup and never leaves an empty placeholder.
+- The build input is `./modules` at the repository root (ignored, never committed) or `MODULES_FILE=/path/to/modules`. Obtain it from the matching patched OpenJDK 25 build image used to produce `j-server.o` (`<jdk-build>/images/jdk/lib/modules` or the equivalent `lib/modules` in the deployed runtime). The Makefile verifies its size and SHA-256, copies it to the RomFS staging directory and generates the runtime digest header; a missing or mismatched input fails the build with the expected values. Verify manually with `sha256sum modules` and `stat -c %s modules`.
+
+### Version compatibility scope (verified vs pending)
+
+Host regression tests exercise the production metadata resolver against the official manifest (936 entries at the time of testing): every entry's metadata resolves, and modern LWJGL 3 clients plus the validated/generalized legacy bridge modes produce filtered arguments, classpaths, Java checks and asset layouts. **Do not treat metadata or static host-linkage tests as proof of universal in-game compatibility.**
+
+- Modern LWJGL 3 `net.minecraft.client.main.Main` clients (1.13+ including 26.1, 26.1.2, current release/snapshot): resolved with Java 25 checks, parent/Fabric inheritance, rule/feature filtering, placeholder substitution, SHA-1 checked client/library metadata, and virtual/map_to_resources asset handling.
+- Legacy 1.5.2: `/legacy/1.5.2` preserved; bridge class rewrites are restricted to the validated 1.5.2 jar digest.
+- Generalized legacy modes: 267 LWJGL 2 `main.Main` versions (`main` mode), 69 default pre-1.6 LaunchWrapper versions (`headless` mode), and 5 RubyDung versions (`rubydung` mode) are classified by the resolver and wired through the bridge/LWJGL 3 adapter layer. Host tests cover transformed client linkage, descriptor-adapter dispatch, game arguments/resources, async RubyDung loading and headless subclass layout validation; actual Switch menu/world/rendering/input/sound checks for these families remain pending hardware verification.
+- Alpha/Indev LaunchWrapper versions requesting `net.minecraft.launchwrapper.AlphaVanillaTweaker` (7 versions) remain explicitly blocked (`unsupported` with a concrete blocker string) because they require an AWT applet/Alphatweak injection entry rather than the default headless `Minecraft` layout.
+- Fabric profiles keep their per-version mods folder, parent metadata/jar inheritance and child library override behavior.
 
 `sdmc:/mc/lx.log` (with the previous boot rotated to `lx.prev.log`, Mesa stderr to `h.prev.log`) reports FPS, frames over 33.3 ms, and average/maximum time inside EGL swap. The `cpu:` line shows the busiest tracked JVM/shim threads and the render thread's CPU usage. 100% is one CPU core. Compare several consecutive samples because the kernel can post CPU time when a thread is descheduled. Total CPU usage covers tracked threads only. Time inside EGL swap includes presentation or VSync waits and is separate from GPU execution time.
 
 Compare resolutions on the same scene after chunks load, and compare the CPU preset at the same resolution during movement. To also log GC and safepoint pauses, create the empty file `sdmc:/mc/perf` before using the launcher. With `autolaunch`, add `-Xlog:gc,safepoint=info:stdout:uptimemillis,tags` to `args.txt` before the main class.
 
+## Troubleshooting (including immediate exit reports)
+
+If Minecraft exits immediately or never reaches a frame:
+
+1. Confirm you launched through **Title Override**, not the Album applet. Album mode intentionally displays only the bold warning and does not touch `sdmc:/mc`.
+2. Collect and compare `sdmc:/mc/lx.log` (current boot) and `sdmc:/mc/lx.prev.log` (previous boot), plus `sdmc:/mc/logs/latest.log` and any `sdmc:/mc/crash-reports/` file from Minecraft itself. If the console wrote an Atmosphère crash report, include it too.
+3. Search `lx.log` for these diagnostic milestones (each is flushed immediately):
+   - `jre modules: installed` / `installation complete` (success) or `jre modules: installation failed: ...` (clear error before JVM).
+   - `diag startup:` (`applet_type`, `operation_mode`, `memory_used/memory_total`) and `diag jvm_start:`.
+   - `launcher: selected version=... profile=... java_required=...`, `launcher: resolved version=...`, `launcher: version=... effective_heap=...`, `launcher: launch prepared ...`.
+   - `milestone: transitioning to JVM initialization`, `milestone: GL context created`, `milestone: first frame presented`.
+4. Distinguish a returned error from a native crash: a normal Java/launcher return logs `exit(<code>)` and the next launch logs `launcher: previous launch returned exit code ...`; a native crash/watchdog trap has no `exit(...)` line and may have an Atmosphère report/fatal wrapper line.
+5. For memory failures (`main stack allocation failed` or low-memory warning), use Title Override, close background apps, lower JVM RAM and/or resolution, and keep at least ~160 MiB free on the SD card for the modules copy/recovery. If `jre modules:` reports a size/SHA mismatch or missing payload, rebuild the NRO with the matching `modules` image described above.
+
+Issue #1 (immediate exit on Switch Lite) has not been reproduced on hardware here; diagnostics are in place, but the report remains unconfirmed until collected logs from the reporter are available.
+
+## Experimental deko3d demo
+
+The default build still uses Mesa NVC0/Zink via EGL and does not link deko3d. An opt-in standalone experiment renders a deterministic Minecraft-like chunk mesh (synthetic atlas, indexed geometry, camera MVP, depth testing, alpha-cutout leaves) with deko3d and compiles its GLSL via `uam`:
+
+```bash
+export DEVKITPRO=/home/kirill/HDD/mc-nx-aot/devkitpro
+export PATH=$DEVKITPRO/devkitA64/bin:$DEVKITPRO/tools/bin:$PATH
+make -C horizon/app deko3d-demo
+# artifact: horizon/deko3d/mc-nx-deko3d-demo.nro
+```
+
+Run `mc-nx-deko3d-demo.nro` on a Switch (Title Override or hbmenu) to see the static textured chunk; `+` exits cleanly. A matching host Mesa OpenGL visual reference using the exact same scene header is at `horizon/deko3d/host/mesa_reference.c`:
+
+```bash
+gcc -O2 -Ihorizon/deko3d/source horizon/deko3d/host/mesa_reference.c -lEGL -lGL -lm -o mesa_reference
+__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
+LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe EGL_PLATFORM=surfaceless \
+  ./mesa_reference mesa_reference.ppm
+```
+
+This demo is **not** Minecraft running on deko3d. The in-game backend request stays open: translating the game's OpenGL 4.3 command stream requires a GL-to-deko3d state/shader/resource translation layer (first missing piece), and only a bounded draw path would be a candidate after that exists.
+
 ## Building
 
-Requires **devkitPro (`devkitA64`)**, Switch portlibs (`SDL2`, `SDL2_ttf`, `libcurl`, `jansson`, `mesa`, `libdrm_nouveau`, `openal-soft`), and a pre-linked OpenJDK 25 HotSpot + musl + LWJGL static object (`j-server.o`, built with `patches/jdk25u-hotspot-nx.patch` applied to `jdk25u`):
+Requires **devkitPro (`devkitA64`)**, Switch portlibs (`SDL2`, `SDL2_ttf`, `libcurl`, `jansson`, `mesa`, `libdrm_nouveau`, `openal-soft`), a pre-linked OpenJDK 25 HotSpot + musl + LWJGL static object (`j-server.o`, built with `patches/jdk25u-hotspot-nx.patch` applied to `jdk25u`), and the matching ignored `modules` input (see above) at the repo root or `MODULES_FILE=...`:
 
-The embedded 1.5.2 bridge also requires a host JDK 25 or newer. The build downloads LWJGL 3.4.1 Java jars into the build directory. Set `LWJGL_JAVA_DIR` to an existing `libraries/org/lwjgl` directory to build offline.
+The embedded legacy bridge also requires a host JDK 25 or newer. The build downloads LWJGL 3.4.1 Java jars into the build directory when `LWJGL_JAVA_DIR` is not set. Set `LWJGL_JAVA_DIR` to an existing `libraries/org/lwjgl` directory to build offline. The default NRO embeds the verified modules image via RomFS; the opt-in `deko3d-demo` target is independent.
 
 ```bash
 export DEVKITPRO=/opt/devkitpro

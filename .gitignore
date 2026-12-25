@@ -12,3 +12,6 @@ horizon/app/build/
 *.map
 *.lst
 *.nacp
+/horizon/deko3d/build/
+/horizon/deko3d/romfs/
+/horizon/legacy/legacy-deps/

@@ -11,6 +11,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lx.h"
+#include "lx_guard_logic.h"
+#include "lx_modules.h"
+#include "lx_diag.h"
 
 
 FILE *lx_log;
@@ -59,6 +62,65 @@ void lx_logf(const char *fmt, ...) {
     vsnprintf(line + k, sizeof line - k, fmt, ap);
     va_end(ap);
     lx_log_write(line, strlen(line));
+}
+
+
+// Mandatory Album-mode guard. Runs before lx_fs_init, networking, log rotation, SDL, downloads or JVM setup.
+// Only AppletType_LibraryApplet (Album) is blocked; Title Override (SystemApplication) and Application work.
+static int lx_album_warning_screen(void) {
+    PrintConsole *con = consoleInit(NULL);
+    if (con) {
+        consoleClear();
+        consoleSetWindow(con, 22, 22, 40, 2);
+        con->flags |= CONSOLE_COLOR_BOLD;
+        printf("\x1b[1mMinecraft cannot run in Applet Mode.\x1b[0m\n");
+        consoleUpdate(con);
+    }
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    PadState pad;
+    padInitializeDefault(&pad);
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
+        if (con) consoleUpdate(con);
+        svcSleepThread(16666666ll);
+    }
+    if (con) consoleExit(con);
+    return 0;
+}
+
+static void lx_log_system_state(const char *tag) {
+    u64 used = 0, total = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    int applet_type = (int)appletGetAppletType();
+    int op_mode = (int)appletGetOperationMode();
+    lx_logf("diag %s: applet_type=%d operation_mode=%d memory_used=%llu MiB memory_total=%llu MiB\n",
+            tag, applet_type, op_mode, (unsigned long long)(used >> 20), (unsigned long long)(total >> 20));
+    if (total && total < (2800ull << 20))
+        lx_logf("diag %s: low-memory applet context detected; launch via Title Override for full memory\n", tag);
+    lx_log_flush();
+}
+
+static int lx_show_startup_error(const char *message) {
+    PrintConsole *con = consoleInit(NULL);
+    if (con) {
+        consoleClear();
+        consoleSetWindow(con, 4, 20, 72, 6);
+        printf("ERROR: %s\n", message);
+        consoleUpdate(con);
+    }
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    PadState pad;
+    padInitializeDefault(&pad);
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
+        if (con) consoleUpdate(con);
+        svcSleepThread(16666666ll);
+    }
+    if (con) consoleExit(con);
+    return 1;
 }
 
 _Noreturn void lx_fatal(const char *fmt, ...) {
@@ -264,6 +326,8 @@ static void rotate_log(const char *path, const char *prev) {
 
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
+    if (lx_album_guard_blocks((int)appletGetAppletType()))
+        return lx_album_warning_screen();
     setenv("NOUVEAU_HORIZON_BO_CACHE_MB", "32", 0);
     lx_fs_init();
     SocketInitConfig scfg = *socketGetDefaultInitConfig();
@@ -287,6 +351,7 @@ int main(int argc, char **argv) {
     atexit(at_exit);
         lx_logf("lxnx start, SD %lld of %lld MiB free\n", (long long)(sd_free >> 20), (long long)(sd_total >> 20));
     if (!socket_inited) lx_logf("socketInitializeDefault failed (%#x)\n", sock_rc);
+    lx_log_system_state("startup");
 
     mkdir(LX_ROOT "/tmp", 0777); mkdir(LX_ROOT "/home", 0777);
     mkdir(LX_ROOT "/jre", 0777); mkdir(LX_ROOT "/jre/bin", 0777);
@@ -310,11 +375,21 @@ int main(int argc, char **argv) {
     static char *args[256];
     int nargs = 0;
     struct stat al_st;
-    if (stat(LX_ROOT "/autolaunch", &al_st) != 0) {
+    int autolaunch = stat(LX_ROOT "/autolaunch", &al_st) == 0;
+    if (autolaunch) {
+        // Automatic install/repair of the JDK module image before autolaunch JVM startup.
+        if (lx_jre_modules_ensure_auto() != 0) {
+            const char *msg = "Java runtime modules could not be installed. Check free space and read sdmc:/mc/lx.log.";
+            lx_logf("FATAL: autolaunch aborted before JVM startup: modules installation failed\n");
+            lx_log_flush();
+            return lx_show_startup_error(msg);
+        }
+    } else {
         int lx_launcher_run(char **out_argv, int max_args);
         nargs = lx_launcher_run(args, 255);
         if (nargs <= 0) return 0;
-    } else {
+    }
+    if (autolaunch) {
         FILE *af = fopen(LX_ROOT "/args.txt", "r");
         static char line[32768];
         while (af && nargs < 255 && fgets(line, sizeof line, af)) {
@@ -335,7 +410,35 @@ int main(int argc, char **argv) {
 
     // block: argc, argv..., NULL, envp..., NULL, auxv pairs - at the top of the Java main stack, like a kernel
     // would put it (musl takes the main thread's stack top from the auxv address)
+#ifdef LX_FAULT_TEST_STACK_ALLOC
+    void *stack = NULL; // controlled fault-injection build for diagnostics only
+#else
     void *stack = memalign(4096, LX_MAIN_STACK);
+#endif
+    if (!stack) {
+        char heap_hint[64] = "unknown";
+        for (int k = 0; k < nargs; k++) {
+            if (!strncmp(args[k], "-Xmx", 4) && strlen(args[k]) < sizeof heap_hint)
+                snprintf(heap_hint, sizeof heap_hint, "%s", args[k]);
+        }
+        u64 used_mib = 0, total_mib = 0;
+        {
+            u64 used = 0, total = 0;
+            svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+            svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+            used_mib = used >> 20; total_mib = total >> 20;
+        }
+        char diag[512];
+        if (lx_format_stack_failure(diag, sizeof diag, (unsigned)(LX_MAIN_STACK >> 20), heap_hint,
+                                    (int)appletGetAppletType(), used_mib, total_mib) == 0) {
+            lx_logf("%s\n", diag);
+        } else {
+            lx_logf("FATAL: main stack allocation failed; use Title Override or lower JVM RAM\n");
+        }
+        lx_log_system_state("stack_alloc_failed");
+        lx_log_flush();
+        return 1;
+    }
     lx_main_stack_lo = (uintptr_t)stack;
     lx_main_stack_hi = lx_main_stack_lo + LX_MAIN_STACK;
     long *block = (long *)(lx_main_stack_hi - 4096);
@@ -355,6 +458,8 @@ int main(int argc, char **argv) {
 
     lx_logf("java main: %d args, stack %p, tls %p+%#lx/%#lx align %lu\n", nargs, stack, __tdata_lma,
             (long)phdrs[1].p_filesz, (long)phdrs[1].p_memsz, (unsigned long)phdrs[1].p_align);
+    lx_logf("milestone: transitioning to JVM initialization (autolaunch=%d, args=%d)\n", autolaunch, nargs);
+    lx_log_system_state("jvm_start");
     lx_thread_init_main();
     jvm_started = 1;
     static Thread wd;
