@@ -180,21 +180,21 @@ jre-romfs:
 	fi
 	@set -e; \
 	dest="$(BUILD)/romfs/jre"; \
-	required="conf/security/java.security conf/logging.properties conf/net.properties conf/sound.properties conf/jaxp.properties conf/jaxp-strict.properties.template conf/management/management.properties conf/management/jmxremote.access conf/management/jmxremote.password.template conf/sdp/sdp.conf.template conf/security/policy/README.txt lib/tzdb.dat lib/jvm.cfg"; \
+	required="conf/security/java.security conf/logging.properties conf/net.properties conf/sound.properties conf/jaxp.properties conf/jaxp-strict.properties.template conf/management/management.properties conf/management/jmxremote.access conf/management/jmxremote.password.template conf/sdp/sdp.conf.template conf/security/policy/README.txt conf/security/policy/unlimited/default_local.policy conf/security/policy/unlimited/default_US_export.policy conf/security/policy/limited/default_local.policy conf/security/policy/limited/default_US_export.policy conf/security/policy/limited/exempt_local.policy lib/tzdb.dat lib/jvm.cfg"; \
 	for rel in $$required; do \
 		if [ ! -f "$(JRE_DIR)/$$rel" ]; then \
 			echo "ERROR: missing JRE support file: $(JRE_DIR)/$$rel"; \
 			exit 1; \
 		fi; \
 		mkdir -p "$$dest/$$(dirname "$$rel")"; \
-		cp -L "$(JRE_DIR)/$$rel" "$$dest/$$rel"; \
+		cp -fL "$(JRE_DIR)/$$rel" "$$dest/$$rel"; \
 	done; \
 	cacerts=""; \
 	if [ -f "$(JRE_DIR)/lib/security/cacerts" ]; then cacerts="$(JRE_DIR)/lib/security/cacerts"; \
 	elif [ -e "/etc/ssl/certs/java/cacerts" ]; then cacerts="/etc/ssl/certs/java/cacerts"; fi; \
-	if [ -n "$$cacerts" ]; then \
+	if [ -n "$cacerts" ]; then \
 		mkdir -p "$$dest/lib/security"; \
-		cp -L "$$cacerts" "$$dest/lib/security/cacerts"; \
+		cp -fL "$$cacerts" "$$dest/lib/security/cacerts"; \
 	else \
 		echo "WARNING: no cacerts source found; skipping JRE cacerts"; \
 	fi; \
