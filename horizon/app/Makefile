@@ -95,7 +95,7 @@ export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
-BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*))) legacy152.bin
+BINFILES	:=	$(filter-out fontconfig.properties,$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))) legacy152.bin
 
 #---------------------------------------------------------------------------------
 # use CXX for linking C++ projects, CC for standard C
@@ -189,6 +189,9 @@ jre-romfs:
 		mkdir -p "$$dest/$$(dirname "$$rel")"; \
 		cp -fL "$(JRE_DIR)/$$rel" "$$dest/$$rel"; \
 	done; \
+	mkdir -p "$(CURDIR)/$(ROMFS)/jre/lib/fonts"; \
+	cp -f "$(TOPDIR)/data/fontconfig.properties" "$(CURDIR)/$(ROMFS)/jre/lib/fontconfig.properties"; \
+	cp -f "$(TOPDIR)/data/font.bin" "$(CURDIR)/$(ROMFS)/jre/lib/fonts/fallback.ttf"; \
 	cacerts=""; \
 	if [ -f "$(JRE_DIR)/lib/security/cacerts" ]; then cacerts="$(JRE_DIR)/lib/security/cacerts"; \
 	elif [ -e "/etc/ssl/certs/java/cacerts" ]; then cacerts="/etc/ssl/certs/java/cacerts"; fi; \

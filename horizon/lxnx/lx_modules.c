@@ -334,6 +334,8 @@ static const JreSupportFile jre_support_files[] = {
     { "conf/security/policy/limited/exempt_local.policy", 0 },
     { "lib/tzdb.dat", 1 },
     { "lib/jvm.cfg", 1 },
+    { "lib/fontconfig.properties", 1 },
+    { "lib/fonts/fallback.ttf", 1 },
     { "lib/security/cacerts", 0 },
 };
 
