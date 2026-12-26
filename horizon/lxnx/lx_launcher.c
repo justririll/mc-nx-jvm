@@ -2014,6 +2014,15 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
     push_arg(out_argv, &n, max_args, strdup("-Djava.library.path=/jre/lib"));
     push_arg(out_argv, &n, max_args, strdup("-Dorg.lwjgl.system.allocator=system"));
     push_arg(out_argv, &n, max_args, strdup("-Dorg.lwjgl.util.NoChecks=true"));
+    if (plan.lwjgl_generation >= 3) {
+        push_arg(out_argv, &n, max_args, strdup("-Dorg.lwjgl.sdl.libname=libglfw.so"));
+        push_arg(out_argv, &n, max_args, strdup("-Dorg.lwjgl.shaderc.libname=libglfw.so"));
+        push_arg(out_argv, &n, max_args, strdup("-Dorg.lwjgl.spvc.libname=libglfw.so"));
+        push_arg(out_argv, &n, max_args, strdup("-Djna.boot.library.name=glfw"));
+        push_arg(out_argv, &n, max_args, strdup("-Djna.boot.library.path=/jre/lib"));
+        push_arg(out_argv, &n, max_args, strdup("-Djna.nounpack=true"));
+        push_arg(out_argv, &n, max_args, strdup("-Djna.nosys=false"));
+    }
     push_arg(out_argv, &n, max_args, strdup("-Djava.net.preferIPv4Stack=true"));
     if (fabric_profile) {
         char mods_arg[256];
@@ -2809,7 +2818,7 @@ static void ensure_sodium_options(void) {
         "  },\n"
         "  \"advanced\": {\n"
         "    \"enable_memory_tracing\": false,\n"
-        "    \"use_advanced_staging_buffers\": true,\n"
+        "    \"use_advanced_staging_buffers\": false,\n"
         "    \"cpu_render_ahead_limit\": 2\n"
         "  }\n"
         "}\n";

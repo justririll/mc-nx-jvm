@@ -363,7 +363,8 @@ int main(int argc, char **argv) {
         "libverify.so", "libprefs.so", "libextnet.so", "libmanagement.so", "libmanagement_ext.so",
         "libfallbackLinker.so", "libsyslookup.so", "libjsig.so", "libawt.so", "libawt_headless.so",
         "libfontmanager.so", "libfreetype.so", "liblwjgl.so", "liblwjgl_opengl.so", "liblwjgl_stb.so",
-        "liblwjgl_tinyfd.so", "liblwjgl_freetype.so", "libglfw.so", "libopenal.so", "libopenal.so.1", NULL };
+        "liblwjgl_tinyfd.so", "liblwjgl_freetype.so", "libglfw.so", "libSDL3.so", "libSDL3.so.0",
+        "libopenal.so", "libopenal.so.1", NULL };
     for (int k = 0; jlibs[k]; k++) {
         char path[256]; snprintf(path, sizeof path, LX_ROOT "/jre/lib/%s", jlibs[k]);
         if (access(path, F_OK) != 0) { FILE *pf = fopen(path, "ab"); if (pf) fclose(pf); }

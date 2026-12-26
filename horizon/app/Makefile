@@ -66,9 +66,15 @@ CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	$(EXTRA_LDFLAGS) -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
+RENDERPEARL_DIR	?=	/home/kirill/HDD/renderpearl-switch-build/install
+ifneq ($(wildcard $(RENDERPEARL_DIR)/include),)
+CFLAGS	+=	-I$(RENDERPEARL_DIR)/include
+endif
+RENDERPEARL_LIBS := -Wl,--start-group $(RENDERPEARL_DIR)/lib/libshaderc_combined.a $(RENDERPEARL_DIR)/lib/libspirv-cross-c.a $(RENDERPEARL_DIR)/lib/libspirv-cross-glsl.a $(RENDERPEARL_DIR)/lib/libspirv-cross-reflect.a $(RENDERPEARL_DIR)/lib/libspirv-cross-core.a $(RENDERPEARL_DIR)/lib/libspirv-cross-util.a -Wl,--end-group
+
 GL_LIBS	?= -lEGL -lglapi -ldrm_nouveau
 LAUNCHER_LIBS := -Wl,--start-group -lSDL2_ttf -lSDL2 -lharfbuzz -lfreetype -lbz2 -lpng16 -lcurl -ljansson -lmbedtls -lmbedx509 -lmbedcrypto -lz -Wl,--end-group
-LIBS	:= $(J_OBJ) $(LAUNCHER_LIBS) $(if $(GL),$(GL_LIBS) -lstdc++ -lm) -lnx
+LIBS	:= $(J_OBJ) $(LAUNCHER_LIBS) $(if $(GL),$(GL_LIBS) $(RENDERPEARL_LIBS) -lstdc++ -lm) -lnx
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing

@@ -10,6 +10,9 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include "lx.h"
+#include "lx_glfw.h"
+#include "lx_sdl3.h"
+#include "lx_renderpearl.h"
 
 typedef void (*GLFWfn)(void);
 typedef struct { int width, height, redBits, greenBits, blueBits, refreshRate; } GLFWvidmode;
@@ -26,6 +29,7 @@ int lx_game_height = 720;
 static GLFWvidmode mode = { 1280, 720, 8, 8, 8, 60 };
 static double mouse_x, mouse_y;
 static int cursor_mode = GLFW_CURSOR_NORMAL;
+static int cursor_visible = 1;
 static int size_sent, fbsize_sent;
 
 // --- EGL window/context ---
@@ -264,7 +268,7 @@ static void cursor_clear_rect(void (*scissor)(int, int, int, int), void (*clear_
     if (w > 0 && h > 0) { scissor(x, y, w, h); clear_gl(0x4000); }
 }
 static void draw_menu_cursor(void) {
-    if (!padkbm || cursor_mode == GLFW_CURSOR_DISABLED) return;
+    if (!padkbm || cursor_mode == GLFW_CURSOR_DISABLED || !cursor_visible) return;
     static int gl_resolved;
     static void (*p_getiv)(unsigned, int *);
     static void (*p_getfv)(unsigned, float *);
@@ -349,12 +353,17 @@ static void glfwSwapBuffers(Win *w) {
         lx_log_flush();
     }
 }
-static void glfwSwapInterval(int i) {
-    if (!dpy) return;
+static int set_swap_interval_shared(int i) {
+    if (!dpy) return 0;
     int iv = vsync_effective_interval(i);
-    if (eglSwapInterval(dpy, iv)) lx_logf("glfw: EGL swap interval %d requested\n", iv);
-    else lx_logf("glfw: EGL swap interval %d failed (%#x)\n", iv, eglGetError());
+    if (eglSwapInterval(dpy, iv)) {
+        lx_logf("glfw: EGL swap interval %d requested\n", iv);
+        return 1;
+    }
+    lx_logf("glfw: EGL swap interval %d failed (%#x)\n", iv, eglGetError());
+    return 0;
 }
+static void glfwSwapInterval(int i) { (void)set_swap_interval_shared(i); }
 // GL tracing (debug; on when sdmc:/pz/gltrace exists): every GL function handed out goes through a stub in lx_gltrace.s
 // and its first call is logged, so a silent kill still shows the last new GL entry point the game reached.
 #define NTRACE 4096
@@ -958,6 +967,75 @@ static const struct { const char *name; GLFWfn fn; } glfw_table[] = {
     N(glfwSetClipboardString),
 };
 
+static LxGlfwCallbacks ext_cb;
+static void ext_key_cb(Win *w, int key, int scancode, int action, int mods) {
+    if (ext_cb.key) ext_cb.key((void *)w, key, scancode, action, mods);
+}
+static void ext_chr_cb(Win *w, unsigned codepoint) {
+    if (ext_cb.chr) ext_cb.chr((void *)w, codepoint);
+}
+static void ext_button_cb(Win *w, int button, int action, int mods) {
+    if (ext_cb.button) ext_cb.button((void *)w, button, action, mods);
+}
+static void ext_cursor_cb(Win *w, double x, double y) {
+    if (ext_cb.cursor) ext_cb.cursor((void *)w, x, y);
+}
+static void ext_scroll_cb(Win *w, double xoff, double yoff) {
+    if (ext_cb.scroll) ext_cb.scroll((void *)w, xoff, yoff);
+}
+static void ext_size_cb(Win *w, int width, int height) {
+    if (ext_cb.size) ext_cb.size((void *)w, width, height);
+}
+static void ext_fbsize_cb(Win *w, int width, int height) {
+    if (ext_cb.fbsize) ext_cb.fbsize((void *)w, width, height);
+}
+static void ext_focus_cb(Win *w, int focused) {
+    if (ext_cb.focus) ext_cb.focus((void *)w, focused);
+}
+static void ext_close_cb(Win *w) {
+    if (ext_cb.close) ext_cb.close((void *)w);
+}
+
+void lx_glfw_backend_set_callbacks(const LxGlfwCallbacks *callbacks) {
+    if (callbacks) ext_cb = *callbacks;
+    else memset(&ext_cb, 0, sizeof ext_cb);
+    cb.key = ext_cb.key ? ext_key_cb : NULL;
+    cb.chr = ext_cb.chr ? ext_chr_cb : NULL;
+    cb.button = ext_cb.button ? ext_button_cb : NULL;
+    cb.cursor = ext_cb.cursor ? ext_cursor_cb : NULL;
+    cb.scroll = ext_cb.scroll ? ext_scroll_cb : NULL;
+    cb.size = ext_cb.size ? ext_size_cb : NULL;
+    cb.fbsize = ext_cb.fbsize ? ext_fbsize_cb : NULL;
+    cb.focus = ext_cb.focus ? ext_focus_cb : NULL;
+    cb.close = ext_cb.close ? ext_close_cb : NULL;
+    size_sent = 0;
+    fbsize_sent = 0;
+}
+
+int lx_glfw_backend_init(void) { return glfwInit(); }
+void lx_glfw_backend_terminate(void) { glfwTerminate(); }
+void *lx_glfw_backend_create_window(int width, int height, const char *title) {
+    return (void *)glfwCreateWindow(width, height, title, NULL, NULL);
+}
+void lx_glfw_backend_destroy_window(void *win) { glfwDestroyWindow((Win *)win); }
+void lx_glfw_backend_make_current(void *win) { glfwMakeContextCurrent((Win *)win); }
+void lx_glfw_backend_swap_buffers(void *win) { glfwSwapBuffers((Win *)win); }
+int lx_glfw_backend_set_swap_interval(int interval) { return set_swap_interval_shared(interval); }
+void *lx_glfw_backend_get_proc(const char *name) { return gl_proc(name); }
+void lx_glfw_backend_poll_events(void) { glfwPollEvents(); }
+void lx_glfw_backend_get_window_size(void *win, int *width, int *height) {
+    glfwGetWindowSize((Win *)win, width, height);
+}
+int lx_glfw_backend_width(void) { return W; }
+int lx_glfw_backend_height(void) { return H; }
+void lx_glfw_backend_set_cursor_pos(void *win, double x, double y) {
+    glfwSetCursorPos((Win *)win, x, y);
+}
+void lx_glfw_backend_set_cursor_mode(void *win, int disabled) {
+    glfwSetInputMode((Win *)win, GLFW_CURSOR, disabled ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+}
+void lx_glfw_backend_set_cursor_visible(int visible) { cursor_visible = visible ? 1 : 0; }
+
 void *lx_alsa_sym(const char *name);
 
 void *lx_jit_reserve(size_t size, intptr_t *delta);
@@ -968,6 +1046,21 @@ void *lxh_dlsym(const char *lib, const char *name) {
     if (!strcmp(name, "lx_jit_flush")) return (void *)lx_jit_flush;
     if (!strcmp(name, "lx_can_read")) return (void *)lx_can_read;
     if (lib && !strncmp(lib, "libasound", 9)) return lx_alsa_sym(name);
+    if (!strncmp(name, "SDL_", 4)) {
+        void *fn = lx_sdl3_sym(name);
+        if (!fn) lx_logf("sdl3: missing %s\n", name);
+        return fn;
+    }
+    if (!strncmp(name, "shaderc_", 8) || !strncmp(name, "spvc_", 5) ||
+        !strncmp(name, "glslang_", 8) ||
+        (!strncmp(name, "spv", 3) && name[3] >= 'A' && name[3] <= 'Z')) {
+        return lx_renderpearl_sym(name);
+    }
+    if (!strncmp(name, "Java_", 5)) {
+        void *fn = lx_jni_compat_sym(name);
+        if (!fn) lx_logf("jni: missing %s\n", name);
+        return fn;
+    }
     if (!strncmp(name, "glfw", 4)) {
         for (size_t i = 0; i < sizeof glfw_table / sizeof *glfw_table; i++)
             if (!strcmp(glfw_table[i].name, name)) return (void *)glfw_table[i].fn;

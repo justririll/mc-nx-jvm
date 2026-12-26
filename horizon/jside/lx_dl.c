@@ -41,7 +41,7 @@ static const char *known[] = {
 static const char *emulated[] = { "libPZClipper64.so", "libPZBullet64.so", "libPZBulletNoOpenGL64.so", "libPZPopMan64.so",
 	"libLighting64.so", "libPZPathFind64.so", "libfmodintegration64.so", "libZNetNoSteam64.so", "libZNetJNI64.so",
 	"libjassimp64.so", "libbink64.so", "libBink2x64.so", NULL };
-static const char *forwarded[] = { "libGL", "libEGL", "libGLES", "libglfw", "libvulkan", "libasound", NULL };
+static const char *forwarded[] = { "libGL", "libEGL", "libGLES", "libglfw", "libSDL3", "libvulkan", "libasound", NULL };
 
 static int cmp(const void *k, const void *e) { return strcmp(k, ((const struct lx_sym *)e)->name); }
 static void *lookup(const char *name)

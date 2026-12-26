@@ -136,7 +136,7 @@ static int special(const char *lp) {
 static void to_lx_stat(const struct stat *s, struct lx_stat *o, const char *lp) {
     memset(o, 0, sizeof *o);
     o->st_dev = 1; o->st_ino = path_hash_fn(lp); o->st_nlink = 1;
-    o->st_mode = (S_ISDIR(s->st_mode) ? LX_S_IFDIR : LX_S_IFREG) | 0755;
+    o->st_mode = S_ISDIR(s->st_mode) ? (LX_S_IFDIR | 0777) : (LX_S_IFREG | 0666);
     o->st_size = s->st_size; o->st_blksize = 4096; o->st_blocks = (s->st_size + 511) / 512;
     o->st_atime_sec = s->st_atime; o->st_mtime_sec = s->st_mtime; o->st_ctime_sec = s->st_ctime;
 }
@@ -1516,14 +1516,25 @@ static long path_op(long n, long dirfd, const char *p, long a2, long a3, long a4
         memcpy((char *)a2, exe, k);
         return k;
     }
-    if (special(lp)) return n == LX_faccessat && special(lp) > 0 ? 0 : -LX_ENOENT;
+    int is_access = n == LX_faccessat || n == LX_faccessat2;
+    if (special(lp)) return is_access && special(lp) > 0 ? 0 : -LX_ENOENT;
     TarNode *tn = lx_tarfs_lookup(lp);
-    if (tn && n == LX_faccessat) return 0;
+    if (tn && is_access) return 0;
     if (tn && n == LX_chdir) { if (!tn->is_dir) return -LX_ENOTDIR; snprintf(cwd, sizeof cwd, "%s", lp); return 0; }
     host(lp, hp, sizeof hp);
     struct stat st;
     switch (n) {
-    case LX_faccessat: return stat(hp, &st) ? lx_err() : 0;
+    case LX_faccessat: case LX_faccessat2: {
+        if (stat(hp, &st) == 0) return 0;
+        int e = errno, ok = 0;
+        mutexLock(&fd_lock);
+        for (int i = 0; i < MAXFD && !ok; i++)
+            if (fds[i].kind == FD_FILE && fds[i].path && !strcmp(fds[i].path, lp) && !fstat(fds[i].nfd, &st)) ok = 1;
+        mutexUnlock(&fd_lock);
+        if (ok) return 0;
+        errno = e;
+        return lx_err();
+    }
     case LX_mkdirat: return mkdir(hp, 0777) ? lx_err() : 0;
     case LX_unlinkat:
         rcache_invalidate_path(lp);
@@ -1800,7 +1811,7 @@ long lx_sys_fs(long n, long a, long b, long c, long d, long e, long f, int *hand
     case LX_shutdown: return do_shutdown(a, (int)b);
     case LX_sendmsg: return do_sendmsg(a, (const void *)b, (int)c);
     case LX_recvmsg: return do_recvmsg(a, (void *)b, (int)c);
-    case LX_faccessat: case LX_mkdirat: case LX_chdir: case LX_readlinkat:
+    case LX_faccessat: case LX_faccessat2: case LX_mkdirat: case LX_chdir: case LX_readlinkat:
         return path_op(n, n == LX_chdir ? LX_AT_FDCWD : a, (const char *)(n == LX_chdir ? a : b), c, d, e);
     case LX_unlinkat: return path_op(n, a, (const char *)b, c, 0, 0);
     case LX_renameat: case LX_renameat2: return path_op(n, a, (const char *)b, c, d, e);

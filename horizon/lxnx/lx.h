@@ -25,7 +25,7 @@ enum {
     LX_accept4 = 242, LX_brk = 214, LX_munmap = 215, LX_mremap = 216,
     LX_mmap = 222, LX_mprotect = 226, LX_msync = 227, LX_mlock = 228, LX_madvise = 233, LX_prlimit64 = 261,
     LX_renameat2 = 276, LX_getrandom = 278, LX_membarrier = 283, LX_statx = 291, LX_rseq = 293,
-    LX_dup = 23, LX_dup3 = 24, LX_mincore = 232,
+    LX_dup = 23, LX_dup3 = 24, LX_mincore = 232, LX_faccessat2 = 439,
 };
 
 // --- errno (asm-generic) ---

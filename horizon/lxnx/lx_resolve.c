@@ -544,7 +544,7 @@ int lx_resolve_version(const json_t *version, const json_t *parent, const json_t
                  "LWJGL 2 entry class %.100s is not a validated bridge entry point", plan->main_class);
     }
 
-    // Arguments: child arguments override parent schema; fall back to parent/library metadata cleanly.
+    // Arguments: inherit parent and child argument objects in order; fall back to minecraftArguments cleanly.
     LxArgContext local_ctx;
     if (!ctx) {
         memset(&local_ctx, 0, sizeof local_ctx);
@@ -552,16 +552,22 @@ int lx_resolve_version(const json_t *version, const json_t *parent, const json_t
         local_ctx.version_type = "release";
         ctx = &local_ctx;
     }
-    const json_t *arg_src = NULL;
-    const json_t *args_obj = json_object_get(version, "arguments");
-    if (json_is_object(args_obj)) arg_src = args_obj;
-    else {
-        args_obj = json_object_get(parent, "arguments");
-        if (json_is_object(args_obj)) arg_src = args_obj;
-    }
-    if (arg_src) {
-        collect_jvm_array(json_object_get(arg_src, "jvm"), plan, ctx, plan);
-        collect_game_array(json_object_get(arg_src, "game"), plan, ctx, plan);
+    const json_t *parent_args = json_is_object(parent) ? json_object_get(parent, "arguments") : NULL;
+    const json_t *child_args = json_object_get(version, "arguments");
+    if (json_is_object(parent_args) || json_is_object(child_args)) {
+        if (json_is_object(parent_args)) {
+            collect_jvm_array(json_object_get(parent_args, "jvm"), plan, ctx, plan);
+            collect_game_array(json_object_get(parent_args, "game"), plan, ctx, plan);
+        }
+        if (json_is_object(child_args)) {
+            collect_jvm_array(json_object_get(child_args, "jvm"), plan, ctx, plan);
+            collect_game_array(json_object_get(child_args, "game"), plan, ctx, plan);
+        }
+        if (plan->ngame_args == 0) {
+            const char *ma = jstr(version, "minecraftArguments");
+            if (!ma || !*ma) ma = jstr(parent, "minecraftArguments");
+            collect_minecraft_args(ma, plan, ctx, plan);
+        }
     } else {
         const char *ma = jstr(version, "minecraftArguments");
         if (!ma || !*ma) ma = jstr(parent, "minecraftArguments");
