@@ -2081,7 +2081,7 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         game_cp = NULL;
     }
     int use_preload = 0;
-    if (!legacy && !legacy_mode[0] && plan.lwjgl_generation >= 3) {
+    if (!legacy && !legacy_mode[0] && !fabric_profile && plan.lwjgl_generation >= 3) {
         const char *preload_rel = "/legacy/preload.jar";
         char preload_host[512];
         snprintf(preload_host, sizeof preload_host, "%s%s", LX_ROOT, preload_rel);
