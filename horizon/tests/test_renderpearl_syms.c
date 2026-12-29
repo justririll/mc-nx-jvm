@@ -131,6 +131,16 @@ static void *mock_new_string_utf(void *env, const char *utf) {
     captured_utf = utf;
     return (void *)(uintptr_t)0x12345678u;
 }
+static const char *captured_field;
+static void *mock_get_static_field_id(void *env, void *cls, const char *name, const char *sig) {
+    (void)env; (void)cls; (void)sig;
+    captured_field = name;
+    return (void *)(uintptr_t)0xfeedbeefu;
+}
+static void *mock_get_static_object_field(void *env, void *cls, void *fid) {
+    (void)env; (void)cls;
+    return fid == (void *)(uintptr_t)0xfeedbeefu ? (void *)(uintptr_t)0x87654321u : NULL;
+}
 
 static void test_renderpearl_symbols(void) {
     CHECK(lx_renderpearl_sym(NULL) == NULL, "NULL renderpearl symbol returns NULL");
@@ -213,6 +223,9 @@ static void test_jni_compat(void) {
     set_last_error(NULL, NULL, 0);
 
     // Verify NewStringUTF is fetched from the exact standard JNI vtable slot 167.
+    CHECK_EQ(LX_JNI_EXCEPTION_CLEAR_SLOT, 17, "JNI ExceptionClear slot constant");
+    CHECK_EQ(LX_JNI_GET_STATIC_FIELD_ID_SLOT, 144, "JNI GetStaticFieldID slot constant");
+    CHECK_EQ(LX_JNI_GET_STATIC_OBJECT_FIELD_SLOT, 145, "JNI GetStaticObjectField slot constant");
     CHECK_EQ(LX_JNI_NEW_STRING_UTF_SLOT, 167, "JNI NewStringUTF slot constant");
     void *env_cell = mock_vtable;
     mock_vtable[167] = (void *)mock_new_string_utf;
@@ -220,9 +233,18 @@ static void test_jni_compat(void) {
     void *(*get_api_checksum)(void *, void *) = lx_jni_compat_sym("Java_com_sun_jna_Native_getAPIChecksum");
     captured_utf = NULL;
     void *ret = get_native_version(&env_cell, NULL);
-    CHECK(ret == (void *)(uintptr_t)0x12345678u, "getNativeVersion returns NewStringUTF result");
-    CHECK(captured_utf && strcmp(captured_utf, "7.0.4") == 0, "getNativeVersion returns exact VERSION_NATIVE");
+    CHECK(ret == (void *)(uintptr_t)0x12345678u, "getNativeVersion fallback returns NewStringUTF result");
+    CHECK(captured_utf && strcmp(captured_utf, "7.0.4") == 0, "getNativeVersion fallback returns VERSION_NATIVE");
     CHECK(captured_utf && strcmp(captured_utf, LX_RENDERPEARL_JNA_NATIVE_VERSION) == 0, "VERSION_NATIVE macro matches");
+    // Dynamic VERSION_NATIVE lookup when cls and GetStaticFieldID/GetStaticObjectField are provided.
+    mock_vtable[144] = (void *)mock_get_static_field_id;
+    mock_vtable[145] = (void *)mock_get_static_object_field;
+    captured_field = NULL;
+    ret = get_native_version(&env_cell, (void *)(uintptr_t)0x1111u);
+    CHECK(ret == (void *)(uintptr_t)0x87654321u, "getNativeVersion returns dynamic VERSION_NATIVE field");
+    CHECK(captured_field && strcmp(captured_field, "VERSION_NATIVE") == 0, "getNativeVersion queries VERSION_NATIVE");
+    mock_vtable[144] = NULL;
+    mock_vtable[145] = NULL;
     captured_utf = NULL;
     ret = get_api_checksum(&env_cell, NULL);
     CHECK(ret == (void *)(uintptr_t)0x12345678u, "getAPIChecksum returns NewStringUTF result");

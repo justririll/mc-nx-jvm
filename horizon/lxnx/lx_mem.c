@@ -313,10 +313,15 @@ static long do_mmap(uintptr_t addr, uintptr_t len, int prot, int flags, int fd, 
             return (long)addr;
         }
         Region *r = find(addr, len);
+        if (r && (flags & LX_MAP_FIXED_NOREPLACE)) return -LX_EEXIST;
         if (!r) {
             if (!low || !low_free(addr, len)) return -LX_EEXIST;
             long a = map_low(addr, len);
-            if (a > 0 && fd >= 0 && lx_fd_pread(fd, (void *)a, len, off) < 0) return -LX_EIO;
+            if (a > 0 && fd >= 0 && lx_fd_pread(fd, (void *)a, len, off) < 0) {
+                Region *nr = find((uintptr_t)a, len);
+                if (nr) drop_region(nr);
+                return -LX_EIO;
+            }
             return a;
         }
         if (r->lazy) {
@@ -379,7 +384,11 @@ static long do_mmap(uintptr_t addr, uintptr_t len, int prot, int flags, int fd, 
     }
     if (low) {
         long a = mmap_low(addr, len);
-        if (a > 0 && fd >= 0 && lx_fd_pread(fd, (void *)a, len, off) < 0) return -LX_EIO;
+        if (a > 0 && fd >= 0 && lx_fd_pread(fd, (void *)a, len, off) < 0) {
+            Region *nr = find((uintptr_t)a, len);
+            if (nr) drop_region(nr);
+            return -LX_EIO;
+        }
         if (a > 0 || (flags & 0x40)) return a;
     }
     // Aligned to half the size (power of two, up to 2 MiB): the GC maps 2x the chunk it wants and unmaps around a

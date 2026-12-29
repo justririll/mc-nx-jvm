@@ -450,6 +450,8 @@ static long do_open(long dirfd, const char *p, int flags, int mode) {
         if (h < 0) need_share = 1;
     }
     Fd *same = NULL;
+    struct Shared *shared_sh = NULL;
+    int shared_idx = -1;
     if (need_share) {
         int upgraded = 0, saved_err = 0;
         mutexLock(&fd_lock);
@@ -484,20 +486,36 @@ static long do_open(long dirfd, const char *p, int flags, int mode) {
                 }
             }
             if (same) {
-                if (!same->sh) { same->sh = calloc(1, sizeof *same->sh); same->sh->refs = 1; }
-                same->sh->refs++;
-                h = same->nfd;
+                if (!same->sh) {
+                    struct Shared *ns = calloc(1, sizeof *ns);
+                    if (!ns) { saved_err = ENOMEM; same = NULL; }
+                    else { ns->refs = 1; same->sh = ns; }
+                }
+                if (same) {
+                    shared_sh = same->sh;
+                    shared_sh->refs++;
+                    shared_idx = (int)(same - fds);
+                    h = same->nfd;
+                }
             }
         }
         mutexUnlock(&fd_lock);
-        if (!same) { if (saved_err) errno = saved_err; return lx_err(); }
+        if (!shared_sh) { if (saved_err) errno = saved_err; return lx_err(); }
         if (!upgraded && (flags & LX_O_TRUNC)) ftruncate(h, 0);
     }
     if (h < 0) return lx_err();
     int fd = alloc_fd(FD_FILE);
-    if (fd < 0) { if (same) { mutexLock(&fd_lock); same->sh->refs--; mutexUnlock(&fd_lock); } else close(h); return fd; }
-    fds[fd].nfd = h; fds[fd].path = strdup(lp); fds[fd].path_hash = path_hash_fn(lp); fds[fd].flags = flags; fds[fd].sh = same ? same->sh : NULL;
-    if (same) lx_logf("open %s: shares fd %d's handle\n", lp, (int)(same - fds));
+    if (fd < 0) {
+        if (shared_sh) {
+            mutexLock(&fd_lock);
+            int last = --shared_sh->refs == 0;
+            mutexUnlock(&fd_lock);
+            if (last) { close(h); free(shared_sh); }
+        } else close(h);
+        return fd;
+    }
+    fds[fd].nfd = h; fds[fd].path = strdup(lp); fds[fd].path_hash = path_hash_fn(lp); fds[fd].flags = flags; fds[fd].sh = shared_sh;
+    if (shared_sh) lx_logf("open %s: shares fd %d's handle\n", lp, shared_idx);
     if (strstr(lp, ".db")) lx_logf("open %s flags %#x -> fd %d (nfd %d)\n", lp, flags, fd, h);   // debug
     return fd;
 }
@@ -1709,14 +1727,18 @@ long lx_sys_fs(long n, long a, long b, long c, long d, long e, long f, int *hand
     case LX_pwrite64: {
         Fd *fp = get(a);
         if (!fp || fp->kind != FD_FILE) return -LX_EBADF;
+        if ((int64_t)d < 0) return -LX_EINVAL;
         rcache_invalidate_hash(fp->path_hash);
         mutexLock(FDLOCK(fp));
         off_t old = lseek(fp->nfd, 0, SEEK_CUR);
-        lseek(fp->nfd, d, SEEK_SET);
+        if (old < 0) { int e = errno; mutexUnlock(FDLOCK(fp)); errno = e; return lx_err(); }
+        if (lseek(fp->nfd, d, SEEK_SET) < 0) { int e = errno; mutexUnlock(FDLOCK(fp)); errno = e; return lx_err(); }
         ssize_t r = write(fp->nfd, (void *)b, c);
+        int e = r < 0 ? errno : 0;
         lseek(fp->nfd, old, SEEK_SET);
         mutexUnlock(FDLOCK(fp));
-        return r < 0 ? lx_err() : r;
+        if (r < 0) { errno = e; return lx_err(); }
+        return r;
     }
     case LX_lseek: {
         Fd *fp = get(a);

@@ -20,6 +20,7 @@
 #include "lx.h"
 #include "font_bin.h"
 #include "legacy152_bin.h"
+#include "preload_bin.h"
 #include "lx_modules.h"
 #include "lx_resolve.h"
 #include "lx_sha1.h"
@@ -1611,8 +1612,8 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         }
         parent_vj = json_load_file(pjson_path, 0, &jerr);
         if (!parent_vj) {
-            json_decref(vj);
             snprintf(errbuf, errcap, "Missing or invalid parent version %s.json", parent_id);
+            json_decref(vj);
             return -1;
         }
     }
@@ -1638,17 +1639,17 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         }
         if (!file_matches_sha1(ai_path, ai_sz_pre, ai_sha_pre)) {
             unlink(ai_path);
+            snprintf(errbuf, errcap, "Asset index %s failed size/SHA-1 verification", ai_id_pre);
             if (parent_vj) json_decref(parent_vj);
             json_decref(vj);
-            snprintf(errbuf, errcap, "Asset index %s failed size/SHA-1 verification", ai_id_pre);
             return -1;
         }
     }
     json_t *aij = json_load_file(ai_path, 0, &jerr);
     if (!aij) {
+        snprintf(errbuf, errcap, "Missing or invalid asset index %s.json", ai_id_pre);
         if (parent_vj) json_decref(parent_vj);
         json_decref(vj);
-        snprintf(errbuf, errcap, "Missing or invalid asset index %s.json", ai_id_pre);
         return -1;
     }
 
@@ -2079,6 +2080,35 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         push_arg(out_argv, &n, max_args, game_cp);
         game_cp = NULL;
     }
+    int use_preload = 0;
+    if (!legacy && !legacy_mode[0] && plan.lwjgl_generation >= 3) {
+        const char *preload_rel = "/legacy/preload.jar";
+        char preload_host[512];
+        snprintf(preload_host, sizeof preload_host, "%s%s", LX_ROOT, preload_rel);
+        mkdirs_parent(preload_host);
+        FILE *pf = fopen(preload_host, "wb");
+        if (pf) {
+            int pfail = fwrite(preload_bin, 1, preload_bin_size, pf) != preload_bin_size;
+            pfail |= fclose(pf) != 0;
+            if (!pfail) {
+                size_t cur_len = strlen(cp);
+                size_t pneed = cur_len + 1 + strlen(preload_rel) + 1;
+                if (pneed > cp_cap) {
+                    size_t ncap = pneed + 1024;
+                    char *np = realloc(cp, ncap);
+                    if (np) {
+                        cp = np;
+                        cp_cap = ncap;
+                    }
+                }
+                if (pneed <= cp_cap) {
+                    snprintf(cp + cur_len, cp_cap - cur_len, ":%s", preload_rel);
+                    use_preload = 1;
+                }
+            }
+        }
+    }
+
     push_arg(out_argv, &n, max_args, cp);
     cp = NULL;
 
@@ -2151,6 +2181,9 @@ static int prepare_and_build_args(const McVer *v, char **out_argv, int max_args,
         return n;
     }
 
+    if (use_preload) {
+        push_arg(out_argv, &n, max_args, strdup("net.mcnx.Preload"));
+    }
     push_arg(out_argv, &n, max_args, strdup(plan.main_class));
     for (int i = 0; i < plan.ngame_args && n < max_args - 1; i++)
         push_arg(out_argv, &n, max_args, strdup(plan.game_args[i]));

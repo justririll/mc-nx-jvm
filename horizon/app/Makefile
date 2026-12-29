@@ -101,7 +101,7 @@ export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
-BINFILES	:=	$(filter-out fontconfig.properties,$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))) legacy152.bin
+BINFILES	:=	$(filter-out fontconfig.properties,$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))) legacy152.bin preload.bin
 
 #---------------------------------------------------------------------------------
 # use CXX for linking C++ projects, CC for standard C
@@ -292,6 +292,11 @@ LEGACY_SRC := $(TOPDIR)/../legacy
 legacy152.bin: $(LEGACY_SRC)/build.sh $(shell find $(LEGACY_SRC)/src -name '*.java')
 	@echo "Building Minecraft 1.5.2 compatibility jar"
 	@$(LEGACY_SRC)/build.sh $@
+
+PRELOAD_SRC := $(TOPDIR)/../preload
+preload.bin: $(PRELOAD_SRC)/build.sh $(PRELOAD_SRC)/src/net/mcnx/Preload.java
+	@echo "Building LWJGL3 native preload jar"
+	@$(PRELOAD_SRC)/build.sh $@
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data

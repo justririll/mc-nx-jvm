@@ -206,7 +206,8 @@ static Win *glfwCreateWindow(int w, int h, const char *title, void *monitor, voi
 static void glfwDestroyWindow(Win *w) {
     if (!w || !dpy) return;
     eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglDestroyContext(dpy, w->ctx); eglDestroySurface(dpy, w->surf);
+    if (w->ctx && w->ctx != EGL_NO_CONTEXT) { eglDestroyContext(dpy, w->ctx); w->ctx = EGL_NO_CONTEXT; }
+    if (w->surf && w->surf != EGL_NO_SURFACE) { eglDestroySurface(dpy, w->surf); w->surf = EGL_NO_SURFACE; }
 }
 static __thread Win *current;
 // GL debug output (debug; on when <root>/gldebug exists): Mesa's error messages name the failing call and argument

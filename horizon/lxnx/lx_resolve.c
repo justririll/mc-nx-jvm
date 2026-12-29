@@ -267,6 +267,40 @@ static int jvm_arg_allowed(const char *arg) {
     return 0;
 }
 
+static int jvm_paired_option(const char *arg) {
+    return arg && (!strcmp(arg, "--add-exports") || !strcmp(arg, "--add-opens") ||
+                   !strcmp(arg, "--add-modules") || !strcmp(arg, "--enable-native-access"));
+}
+
+static void emit_jvm_token_list(const json_t *arr, const LxPlan *plan, const LxArgContext *ctx, LxPlan *out) {
+    size_t n = json_array_size(arr);
+    for (size_t i = 0; i < n; i++) {
+        const char *sv = json_string_value(json_array_get(arr, i));
+        if (!sv) continue;
+        if (jvm_paired_option(sv) && i + 1 < n) {
+            const char *val = json_string_value(json_array_get(arr, i + 1));
+            if (val && *val && val[0] != '-') {
+                char *sub = lx_resolve_subst(plan, ctx, val);
+                if (sub) {
+                    size_t need = strlen(sv) + 1 + strlen(sub) + 1;
+                    char *joined = malloc(need);
+                    if (joined) {
+                        snprintf(joined, need, "%s=%s", sv, sub);
+                        plan_add_args(&out->jvm_args, &out->njvm_args, joined);
+                        free(joined);
+                    }
+                    free(sub);
+                }
+                i++;
+                continue;
+            }
+        }
+        if (!jvm_arg_allowed(sv)) continue;
+        char *sub = lx_resolve_subst(plan, ctx, sv);
+        if (sub) { plan_add_args(&out->jvm_args, &out->njvm_args, sub); free(sub); }
+    }
+}
+
 static void collect_jvm_array(const json_t *arr, const LxPlan *plan, const LxArgContext *ctx,
                               LxPlan *out) {
     if (!json_is_array(arr)) return;
@@ -275,6 +309,24 @@ static void collect_jvm_array(const json_t *arr, const LxPlan *plan, const LxArg
         json_t *it = json_array_get(arr, i);
         if (json_is_string(it)) {
             const char *sv = json_string_value(it);
+            if (jvm_paired_option(sv) && i + 1 < n && json_is_string(json_array_get(arr, i + 1))) {
+                const char *val = json_string_value(json_array_get(arr, i + 1));
+                if (val && *val && val[0] != '-') {
+                    char *sub = lx_resolve_subst(plan, ctx, val);
+                    if (sub) {
+                        size_t need = strlen(sv) + 1 + strlen(sub) + 1;
+                        char *joined = malloc(need);
+                        if (joined) {
+                            snprintf(joined, need, "%s=%s", sv, sub);
+                            plan_add_args(&out->jvm_args, &out->njvm_args, joined);
+                            free(joined);
+                        }
+                        free(sub);
+                    }
+                    i++;
+                    continue;
+                }
+            }
             if (!jvm_arg_allowed(sv)) continue;
             char *sub = lx_resolve_subst(plan, ctx, sv);
             if (sub) { plan_add_args(&out->jvm_args, &out->njvm_args, sub); free(sub); }
@@ -287,13 +339,7 @@ static void collect_jvm_array(const json_t *arr, const LxPlan *plan, const LxArg
                     if (sub) { plan_add_args(&out->jvm_args, &out->njvm_args, sub); free(sub); }
                 }
             } else if (json_is_array(val)) {
-                size_t nv = json_array_size(val);
-                for (size_t k = 0; k < nv; k++) {
-                    const char *sv = json_string_value(json_array_get(val, k));
-                    if (!sv || !jvm_arg_allowed(sv)) continue;
-                    char *sub = lx_resolve_subst(plan, ctx, sv);
-                    if (sub) { plan_add_args(&out->jvm_args, &out->njvm_args, sub); free(sub); }
-                }
+                emit_jvm_token_list(val, plan, ctx, out);
             }
         }
     }
@@ -554,24 +600,21 @@ int lx_resolve_version(const json_t *version, const json_t *parent, const json_t
     }
     const json_t *parent_args = json_is_object(parent) ? json_object_get(parent, "arguments") : NULL;
     const json_t *child_args = json_object_get(version, "arguments");
-    if (json_is_object(parent_args) || json_is_object(child_args)) {
-        if (json_is_object(parent_args)) {
-            collect_jvm_array(json_object_get(parent_args, "jvm"), plan, ctx, plan);
-            collect_game_array(json_object_get(parent_args, "game"), plan, ctx, plan);
-        }
-        if (json_is_object(child_args)) {
-            collect_jvm_array(json_object_get(child_args, "jvm"), plan, ctx, plan);
-            collect_game_array(json_object_get(child_args, "game"), plan, ctx, plan);
-        }
-        if (plan->ngame_args == 0) {
-            const char *ma = jstr(version, "minecraftArguments");
-            if (!ma || !*ma) ma = jstr(parent, "minecraftArguments");
-            collect_minecraft_args(ma, plan, ctx, plan);
-        }
+    if (json_is_object(parent_args)) {
+        collect_jvm_array(json_object_get(parent_args, "jvm"), plan, ctx, plan);
+        collect_game_array(json_object_get(parent_args, "game"), plan, ctx, plan);
+    } else if (json_is_object(parent)) {
+        const char *pma = jstr(parent, "minecraftArguments");
+        if (pma && *pma) collect_minecraft_args(pma, plan, ctx, plan);
+    }
+    if (json_is_object(child_args)) {
+        collect_jvm_array(json_object_get(child_args, "jvm"), plan, ctx, plan);
+        collect_game_array(json_object_get(child_args, "game"), plan, ctx, plan);
     } else {
-        const char *ma = jstr(version, "minecraftArguments");
-        if (!ma || !*ma) ma = jstr(parent, "minecraftArguments");
-        collect_minecraft_args(ma, plan, ctx, plan);
+        const char *cma = jstr(version, "minecraftArguments");
+        if (cma && *cma) {
+            if (plan->ngame_args == 0) collect_minecraft_args(cma, plan, ctx, plan);
+        }
     }
     return plan->ok ? 0 : -1;
 }

@@ -461,7 +461,7 @@ static void test_behavior(void) {
     bool (*vk_create_surface)(SDL_Window *, void *, const void *, uint64_t *) = lx_sdl3_sym("SDL_Vulkan_CreateSurface");
     bool (*vk_present_support)(void *, void *, uint32_t) = lx_sdl3_sym("SDL_Vulkan_GetPresentationSupport");
     const char *(*get_error)(void) = lx_sdl3_sym("SDL_GetError");
-    void (*clear_error)(void) = lx_sdl3_sym("SDL_ClearError");
+    bool (*clear_error)(void) = lx_sdl3_sym("SDL_ClearError");
 
     bool (*push_event)(const SDL_Event *) = lx_sdl3_sym("SDL_PushEvent");
     bool (*poll_event)(SDL_Event *) = lx_sdl3_sym("SDL_PollEvent");

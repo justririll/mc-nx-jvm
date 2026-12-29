@@ -180,6 +180,9 @@ typedef void (*LxRpFn)(void);
 typedef struct { const char *name; LxRpFn fn; } LxRpEntry;
 
 // --- Minimal JNI compatibility for JNA and LWJGL 3.4.3 ---
+typedef void (*LxJniExceptionClearFn)(void *env);
+typedef void *(*LxJniGetStaticFieldIdFn)(void *env, void *cls, const char *name, const char *sig);
+typedef void *(*LxJniGetStaticObjectFieldFn)(void *env, void *cls, void *fid);
 typedef void *(*LxJniNewStringUtfFn)(void *env, const char *utf);
 
 static void *rp_new_string_utf(void *env, const char *utf) {
@@ -190,11 +193,28 @@ static void *rp_new_string_utf(void *env, const char *utf) {
     return fn ? fn(env, utf) : NULL;
 }
 
+static void *rp_get_static_string_field(void *env, void *cls, const char *field_name) {
+    if (!env || !cls) return NULL;
+    void **vtable = *(void ***)env;
+    if (!vtable) return NULL;
+    LxJniGetStaticFieldIdFn get_fid = (LxJniGetStaticFieldIdFn)vtable[LX_JNI_GET_STATIC_FIELD_ID_SLOT];
+    LxJniGetStaticObjectFieldFn get_obj = (LxJniGetStaticObjectFieldFn)vtable[LX_JNI_GET_STATIC_OBJECT_FIELD_SLOT];
+    if (!get_fid || !get_obj) return NULL;
+    void *fid = get_fid(env, cls, field_name, "Ljava/lang/String;");
+    if (!fid) {
+        LxJniExceptionClearFn clear_exc = (LxJniExceptionClearFn)vtable[LX_JNI_EXCEPTION_CLEAR_SLOT];
+        if (clear_exc) clear_exc(env);
+        return NULL;
+    }
+    return get_obj(env, cls, fid);
+}
+
 static void Java_com_sun_jna_Native_initIDs(void *env, void *cls) { (void)env; (void)cls; }
 
 static void *Java_com_sun_jna_Native_getNativeVersion(void *env, void *cls) {
-    (void)cls;
-    return rp_new_string_utf(env, LX_RENDERPEARL_JNA_NATIVE_VERSION);
+    // Dynamically read com.sun.jna.Native.VERSION_NATIVE so all JNA versions (5.14 / 5.17 / 5.19+) match.
+    void *dyn = rp_get_static_string_field(env, cls, "VERSION_NATIVE");
+    return dyn ? dyn : rp_new_string_utf(env, LX_RENDERPEARL_JNA_NATIVE_VERSION);
 }
 
 static void *Java_com_sun_jna_Native_getAPIChecksum(void *env, void *cls) {

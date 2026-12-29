@@ -88,6 +88,14 @@ static int sdl3_gl_attrs[32] = {
 static Sdl3EventSlot sdl3_queue[SDL3_EVENT_CAPACITY];
 static Sdl3EventSlot sdl3_scratch[SDL3_EVENT_CAPACITY];
 static int sdl3_queue_head, sdl3_queue_tail, sdl3_queue_count;
+#if !SDL3_HOST
+static Mutex sdl3_queue_mu;
+static inline void sdl3_q_lock(void) { mutexLock(&sdl3_queue_mu); }
+static inline void sdl3_q_unlock(void) { mutexUnlock(&sdl3_queue_mu); }
+#else
+static inline void sdl3_q_lock(void) {}
+static inline void sdl3_q_unlock(void) {}
+#endif
 
 static SDL_DisplayMode sdl3_fullscreen_mode = {
     .displayID = SDL3_DISPLAY_ID,
@@ -181,7 +189,8 @@ static void sdl3_slot_copy(Sdl3EventSlot *dst, const Sdl3EventSlot *src) {
 }
 
 static bool sdl3_push_event_slot(const SDL_Event *ev, const char *text) {
-    if (sdl3_queue_count >= SDL3_EVENT_CAPACITY) return false;
+    sdl3_q_lock();
+    if (sdl3_queue_count >= SDL3_EVENT_CAPACITY) { sdl3_q_unlock(); return false; }
     Sdl3EventSlot *slot = &sdl3_queue[sdl3_queue_tail];
     memset(slot, 0, sizeof *slot);
     slot->ev = *ev;
@@ -200,24 +209,30 @@ static bool sdl3_push_event_slot(const SDL_Event *ev, const char *text) {
     }
     sdl3_queue_tail = (sdl3_queue_tail + 1) % SDL3_EVENT_CAPACITY;
     sdl3_queue_count++;
+    sdl3_q_unlock();
     return true;
 }
 
 static bool sdl3_pop_event(SDL_Event *out) {
-    if (sdl3_queue_count == 0) return false;
+    sdl3_q_lock();
+    if (sdl3_queue_count == 0) { sdl3_q_unlock(); return false; }
     Sdl3EventSlot *slot = &sdl3_queue[sdl3_queue_head];
     if (out) *out = slot->ev;
     sdl3_queue_head = (sdl3_queue_head + 1) % SDL3_EVENT_CAPACITY;
     sdl3_queue_count--;
+    sdl3_q_unlock();
     return true;
 }
 
 static void sdl3_clear_events(void) {
+    sdl3_q_lock();
     sdl3_queue_head = sdl3_queue_tail = sdl3_queue_count = 0;
+    sdl3_q_unlock();
 }
 
 static void sdl3_flush_events_range(uint32_t min_type, uint32_t max_type) {
     if (min_type > max_type) return;
+    sdl3_q_lock();
     int out = 0;
     for (int i = 0; i < sdl3_queue_count; i++) {
         Sdl3EventSlot *slot = &sdl3_queue[(sdl3_queue_head + i) % SDL3_EVENT_CAPACITY];
@@ -229,6 +244,7 @@ static void sdl3_flush_events_range(uint32_t min_type, uint32_t max_type) {
     sdl3_queue_head = 0;
     sdl3_queue_tail = out % SDL3_EVENT_CAPACITY;
     sdl3_queue_count = out;
+    sdl3_q_unlock();
 }
 
 static uint32_t sdl3_primary_window_id(void) {
@@ -479,10 +495,10 @@ static void sdl3_init_pixel_formats(void) {
         d->Gmask = specs[i].g;
         d->Bmask = specs[i].b;
         d->Amask = specs[i].a;
-        for (int shift = 0; shift < 32 && !(specs[i].r & (1u << shift)); shift++) d->Rshift = (uint8_t)shift;
-        for (int shift = 0; shift < 32 && !(specs[i].g & (1u << shift)); shift++) d->Gshift = (uint8_t)shift;
-        for (int shift = 0; shift < 32 && !(specs[i].b & (1u << shift)); shift++) d->Bshift = (uint8_t)shift;
-        for (int shift = 0; shift < 32 && !(specs[i].a & (1u << shift)); shift++) d->Ashift = (uint8_t)shift;
+        d->Rshift = specs[i].r ? (uint8_t)__builtin_ctz(specs[i].r) : 0;
+        d->Gshift = specs[i].g ? (uint8_t)__builtin_ctz(specs[i].g) : 0;
+        d->Bshift = specs[i].b ? (uint8_t)__builtin_ctz(specs[i].b) : 0;
+        d->Ashift = specs[i].a ? (uint8_t)__builtin_ctz(specs[i].a) : 0;
         uint32_t masks[4] = { specs[i].r, specs[i].g, specs[i].b, specs[i].a };
         uint8_t *bits[4] = { &d->Rbits, &d->Gbits, &d->Bbits, &d->Abits };
         for (int k = 0; k < 4; k++) {
@@ -528,6 +544,7 @@ static void sdl3_key_callback(void *win, int key, int scancode, int action, int 
 
 static void sdl3_char_callback(void *win, unsigned codepoint) {
     (void)win;
+    if (!sdl3_primary_window || !sdl3_primary_window->text_input) return;
     char utf8[5];
     sdl3_utf8_encode(codepoint, utf8);
     SDL_Event ev;
@@ -742,7 +759,7 @@ static void sdl3_quit(void) {
 }
 
 static const char *sdl3_get_error(void) { return sdl3_error; }
-static void sdl3_clear_error_fn(void) { sdl3_clear_error(); }
+static bool sdl3_clear_error_fn(void) { sdl3_clear_error(); return true; }
 
 static bool sdl3_set_hint(const char *name, const char *value) {
     (void)name; (void)value;
@@ -791,13 +808,14 @@ static bool sdl3_show_simple_message_box(uint32_t flags, const char *title, cons
 static SDL_DisplayID sdl3_get_primary_display(void) { return SDL3_DISPLAY_ID; }
 
 static SDL_DisplayID *sdl3_get_displays(int *count) {
-    SDL_DisplayID *ids = malloc(sizeof *ids);
+    SDL_DisplayID *ids = calloc(2, sizeof *ids);
     if (!ids) {
         sdl3_set_error("Out of memory");
         if (count) *count = 0;
         return NULL;
     }
     ids[0] = SDL3_DISPLAY_ID;
+    ids[1] = 0;
     if (count) *count = 1;
     return ids;
 }
@@ -856,12 +874,13 @@ static SDL_DisplayMode **sdl3_get_fullscreen_display_modes(SDL_DisplayID display
         sdl3_set_error("Invalid display ID %u", displayID);
         return NULL;
     }
-    SDL_DisplayMode **modes = malloc(sizeof *modes);
+    SDL_DisplayMode **modes = calloc(2, sizeof *modes);
     if (!modes) {
         sdl3_set_error("Out of memory");
         return NULL;
     }
     modes[0] = &sdl3_fullscreen_mode;
+    modes[1] = NULL;
     if (count) *count = 1;
     return modes;
 }
@@ -1127,19 +1146,40 @@ static SDL_WindowFlags sdl3_get_window_flags(SDL_Window *window) {
     return flags;
 }
 
+static uint32_t sdl3_get_window_id(SDL_Window *window) {
+    return (window && window->in_use) ? window->id : 0;
+}
+
+static SDL_Window *sdl3_get_window_from_id(uint32_t id) {
+    if (!id) return NULL;
+    for (int i = 0; i < SDL3_MAX_WINDOWS; i++) {
+        if (sdl3_windows[i].in_use && sdl3_windows[i].id == id)
+            return &sdl3_windows[i];
+    }
+    return NULL;
+}
+
+static float sdl3_get_display_content_scale(SDL_DisplayID displayID) {
+    return displayID == SDL3_DISPLAY_ID ? 1.0f : 0.0f;
+}
+
+static float sdl3_get_window_display_scale(SDL_Window *window) {
+    return (window && window->in_use) ? 1.0f : 0.0f;
+}
+
+static float sdl3_get_float_property(uint32_t props, const char *name, float default_value) {
+    (void)props; (void)name;
+    return default_value;
+}
+
 static SDL_Window *sdl3_get_window_from_event(const SDL_Event *event) {
     if (!event) return NULL;
     uint32_t type = event->type;
     if (type == SDL_EVENT_QUIT || type == SDL_EVENT_TERMINATING) return NULL;
     if (type >= SDL_EVENT_DISPLAY_ORIENTATION && type <= 344) return NULL;
     uint32_t id = event->window.windowID;
-    if (id) {
-        for (int i = 0; i < SDL3_MAX_WINDOWS; i++) {
-            if (sdl3_windows[i].in_use && sdl3_windows[i].id == id)
-                return &sdl3_windows[i];
-        }
-    }
-    return sdl3_primary_window;
+    if (id) return sdl3_get_window_from_id(id);
+    return NULL;
 }
 
 // --- OpenGL (Mesa EGL through shared GLFW backend) ---
@@ -1304,11 +1344,21 @@ static void sdl3_pump_events(void) {
 static bool sdl3_poll_event(SDL_Event *event) {
     if (!event) {
         if (!sdl3_pumped_cycle) sdl3_pump_events();
-        return sdl3_queue_count > 0;
+        sdl3_q_lock();
+        int has = sdl3_queue_count > 0;
+        sdl3_q_unlock();
+        if (!has) sdl3_pumped_cycle = 0;
+        return has != 0;
     }
-    if (sdl3_queue_count == 0) {
+    sdl3_q_lock();
+    int empty = sdl3_queue_count == 0;
+    sdl3_q_unlock();
+    if (empty) {
         if (!sdl3_pumped_cycle) sdl3_pump_events();
-        if (sdl3_queue_count == 0) {
+        sdl3_q_lock();
+        empty = sdl3_queue_count == 0;
+        sdl3_q_unlock();
+        if (empty) {
             sdl3_pumped_cycle = 0;
             return false;
         }
@@ -1327,17 +1377,24 @@ static void sdl3_flush_events(uint32_t min_type, uint32_t max_type) {
 }
 
 static bool sdl3_has_event(uint32_t type) {
-    for (int i = 0; i < sdl3_queue_count; i++)
-        if (sdl3_queue[(sdl3_queue_head + i) % SDL3_EVENT_CAPACITY].ev.type == type) return true;
-    return false;
+    sdl3_q_lock();
+    bool found = false;
+    for (int i = 0; i < sdl3_queue_count; i++) {
+        if (sdl3_queue[(sdl3_queue_head + i) % SDL3_EVENT_CAPACITY].ev.type == type) { found = true; break; }
+    }
+    sdl3_q_unlock();
+    return found;
 }
 
 static bool sdl3_has_events(uint32_t min_type, uint32_t max_type) {
+    sdl3_q_lock();
+    bool found = false;
     for (int i = 0; i < sdl3_queue_count; i++) {
         uint32_t type = sdl3_queue[(sdl3_queue_head + i) % SDL3_EVENT_CAPACITY].ev.type;
-        if (type >= min_type && type <= max_type) return true;
+        if (type >= min_type && type <= max_type) { found = true; break; }
     }
-    return false;
+    sdl3_q_unlock();
+    return found;
 }
 
 static void sdl3_flush_event(uint32_t type) { sdl3_flush_events_range(type, type); }
@@ -1612,6 +1669,11 @@ static const struct { const char *name; Sdl3Fn fn; } sdl3_table[] = {
     S("SDL_HasEvents", sdl3_has_events),
     S("SDL_FlushEvent", sdl3_flush_event),
     S("SDL_PushEvent", sdl3_push_event),
+    S("SDL_GetDisplayContentScale", sdl3_get_display_content_scale),
+    S("SDL_GetFloatProperty", sdl3_get_float_property),
+    S("SDL_GetWindowDisplayScale", sdl3_get_window_display_scale),
+    S("SDL_GetWindowFromID", sdl3_get_window_from_id),
+    S("SDL_GetWindowID", sdl3_get_window_id),
     S("SDL_Vulkan_DestroySurface", sdl3_vulkan_destroy_surface),
     // Remaining lwjgl-sdl module functions are resolved eagerly by LWJGL's Functions classes.
 #include "lx_sdl3_stub_names.inc"
